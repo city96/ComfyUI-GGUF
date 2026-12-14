@@ -815,22 +815,73 @@ def strip_quant_suffix(name):
         name = name[:match.start()]
     return name
 
-def gguf_mmproj_loader(path):
-    # Reverse version of Qwen2VLVisionModel.modify_tensors
-    logging.info("Attenpting to find mmproj file for text encoder...")
+
+# Widget values the CLIP loaders offer for the optional mmproj selector.
+MMPROJ_SELECTION_AUTO = "Auto"
+MMPROJ_SELECTION_DISABLED = "Off"
+
+
+class MmprojSelection:
+    """Which vision-projector sidecar (if any) was loaded for one text encoder."""
+
+    def __init__(self, status, name=None, candidates=()):
+        # "auto" (matched by filename), "explicit" (chosen by the user), "disabled" (Off).
+        self.status = status
+        self.name = name
+        self.candidates = tuple(candidates)
+
+    @property
+    def used(self):
+        return self.name is not None
+
+    def __repr__(self):
+        return f"MmprojSelection(status={self.status!r}, name={self.name!r})"
+
+
+def is_mmproj_filename(fname):
+    name, ext = os.path.splitext(os.path.basename(fname))
+    return ext.lower() == ".gguf" and "mmproj" in name.lower()
+
+
+def list_mmproj_sidecars(path):
+    """Return the mmproj candidate file names next to ``path``, sorted."""
+    root = os.path.dirname(path)
+    return sorted(fname for fname in os.listdir(root) if is_mmproj_filename(fname))
+
+
+def resolve_mmproj_sidecar(text_encoder_path, selection=MMPROJ_SELECTION_AUTO):
+    """Resolve the mmproj sidecar for one text encoder.
+
+    ``selection`` is ``"Auto"`` to match by file name, ``"Off"`` to load no vision
+    projector, or an explicit sidecar file name. Ambiguous auto matches keep the
+    historical behavior of using the first candidate.
+    """
+    tenc_fname = os.path.basename(text_encoder_path)
+    root = os.path.dirname(text_encoder_path)
+
+    requested = selection if selection else MMPROJ_SELECTION_AUTO
+    if requested.strip().lower() == MMPROJ_SELECTION_DISABLED.lower():
+        # No directory scan, so a disabled projector can never pick a file up.
+        return MmprojSelection("disabled")
+
+    if requested.strip().lower() != MMPROJ_SELECTION_AUTO.lower():
+        # An explicit selection is never name-matched, so it stays unambiguous.
+        candidates = list_mmproj_sidecars(text_encoder_path)
+        resolved = requested if os.path.isabs(requested) else os.path.join(root, requested)
+        if os.path.basename(resolved) not in candidates:
+            raise FileNotFoundError(
+                f"The selected mmproj '{requested}' is not a vision projector next to "
+                f"text encoder '{tenc_fname}'. Available: "
+                f"{', '.join(candidates) if candidates else '(none)'}."
+            )
+        return MmprojSelection("explicit", name=requested)
 
     # get name to match w/o quant suffix
-    tenc_fname = os.path.basename(path)
     tenc = os.path.splitext(tenc_fname)[0].lower()
     tenc = strip_quant_suffix(tenc)
 
     # try and find matching mmproj
-    root = os.path.dirname(path)
-    sidecars = []
-    for fname in os.listdir(root):
-        name, ext = os.path.splitext(fname)
-        if ext.lower() == ".gguf" and "mmproj" in name.lower():
-            sidecars.append(fname)
+    sidecars = list_mmproj_sidecars(text_encoder_path)
     target = [fname for fname in sidecars if tenc in fname.lower()]
 
     if len(target) == 0 and tenc.startswith("qwen3-vl-"):
@@ -844,12 +895,32 @@ def gguf_mmproj_loader(path):
 
     if len(target) == 0:
         logging.error(f"Error: Can't find mmproj file for '{tenc_fname}' (matching:'{tenc}')! Qwen-Image-Edit will be broken!")
-        return {}
+        return MmprojSelection("auto", candidates=sidecars)
     if len(target) > 1:
         logging.error(f"Ambiguous mmproj for text encoder '{tenc_fname}', will use first match.")
 
-    logging.info(f"Using mmproj '{target[0]}' for text encoder '{tenc_fname}'.")
-    target = os.path.join(root, target[0])
+    return MmprojSelection("auto", name=target[0], candidates=target)
+
+
+def gguf_mmproj_loader(path, selection=None, selection_result=None):
+    # Reverse version of Qwen2VLVisionModel.modify_tensors
+    logging.info("Attenpting to find mmproj file for text encoder...")
+
+    tenc_fname = os.path.basename(path)
+    resolved = resolve_mmproj_sidecar(path, selection)
+    if selection_result is not None:
+        selection_result.append(resolved)
+
+    if not resolved.used:
+        if resolved.status == "disabled":
+            logging.info(
+                f"Skipping the mmproj for text encoder '{tenc_fname}'; the vision "
+                "projector was turned off."
+            )
+        return {}
+
+    logging.info(f"Using mmproj '{resolved.name}' for text encoder '{tenc_fname}'.")
+    target = os.path.join(os.path.dirname(path), resolved.name)
     vsd, _ = gguf_sd_loader(target, is_text_model=True)
 
     # concat 4D to 5D
@@ -1146,7 +1217,7 @@ def dequantize_raw_lm_head(sd):
             logging.warning(f"Dequantizing lm_head.weight to prevent raw-block matmul.")
             sd["lm_head.weight"] = dequantize_tensor(lm_head, dtype=torch.float16)
 
-def gguf_clip_loader(path, dynamic=False, progress_callback=None, return_extra=False):
+def gguf_clip_loader(path, dynamic=False, progress_callback=None, return_extra=False, mmproj_selection=None):
     sd, extra = gguf_sd_loader(
         path,
         is_text_model=True,
@@ -1165,6 +1236,10 @@ def gguf_clip_loader(path, dynamic=False, progress_callback=None, return_extra=F
             f"{' or '.join(QWEN3VL_TEXT_ONLY_VARIANTS)} GGUF."
         )
     extra["qwen3vl_text_only"] = qwen3vl_text_only
+    # Reports which vision projector (if any) this encoder used; stays None when the
+    # encoder never consults a sidecar.
+    extra["mmproj"] = None
+    mmproj_results = []
     if arch == "minimax_music3" and "tokenizer_json" in sd:
         sd["tokenizer_json"] = normalize_raw_byte_tensor(sd["tokenizer_json"])
     if arch in {"t5", "t5encoder"}:
@@ -1189,7 +1264,7 @@ def gguf_clip_loader(path, dynamic=False, progress_callback=None, return_extra=F
         dequantize_raw_lm_head(sd)
         if not any(key.startswith(("model.visual.", "visual.")) for key in sd):
             # No embedded vision tower: use the mmproj sidecar, as the llama.cpp branch does.
-            sd.update(gguf_mmproj_loader(path))
+            sd.update(gguf_mmproj_loader(path, selection=mmproj_selection, selection_result=mmproj_results))
     elif arch in {"llama", "qwen2vl", "qwen3", "qwen3vl", "qwen35", "gemma3", "gemma4"}:
         # TODO: pass model_options["vocab_size"] to loader somehow
         temb_key = "token_embd.weight"
@@ -1214,17 +1289,19 @@ def gguf_clip_loader(path, dynamic=False, progress_callback=None, return_extra=F
         elif arch == "qwen35":
             sd = sd_map_replace(sd, QWEN35_SD_MAP)
             sd = qwen35_corrections(sd)
-            vsd = gguf_mmproj_loader(path)
+            vsd = gguf_mmproj_loader(path, selection=mmproj_selection, selection_result=mmproj_results)
             sd.update(vsd)
         else:
             sd = sd_map_replace(sd, LLAMA_SD_MAP)
         if arch == "llama":
             sd = llama_permute(sd, 32, 8) # L3 / Mistral
         if arch == "qwen2vl":
-            vsd = gguf_mmproj_loader(path)
+            vsd = gguf_mmproj_loader(path, selection=mmproj_selection, selection_result=mmproj_results)
             sd.update(vsd)
         if arch == "qwen3vl":
-            vsd = {} if qwen3vl_text_only else gguf_mmproj_loader(path)
+            vsd = {} if qwen3vl_text_only else gguf_mmproj_loader(
+                path, selection=mmproj_selection, selection_result=mmproj_results
+            )
             if vsd and "model.layers.49.self_attn.q_proj.weight" in sd:
                 # MiniMax H3 receives the Qwen3-VL vision tower under
                 # ``visual.*``, unlike the standalone Qwen3-VL variants.
@@ -1262,4 +1339,9 @@ def gguf_clip_loader(path, dynamic=False, progress_callback=None, return_extra=F
         logging.info(f"Dequantized {dequantized_count} tensors for Ideogram model ({target_dtype})")
     else:
         pass
+    if mmproj_results:
+        # Report the sidecar that was actually used for this encoder.
+        extra["mmproj"] = next(
+            (result for result in mmproj_results if result.used), mmproj_results[0]
+        )
     return (sd, extra) if return_extra else sd

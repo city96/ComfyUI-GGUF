@@ -4,6 +4,12 @@ Loads one text encoder through ComfyUI's DynamicVRAM path.
 
 Use this node when DynamicVRAM is enabled and the text encoder benefits from demand loading. It accepts GGUF and regular text-encoder files.
 
+## Vision projector (mmproj)
+
+- **mmproj_name**: Optional. **Auto** (default) matches a `mmproj-*.gguf` sidecar
+  next to the selected encoder by file name. Pick a listed file to load that
+  exact projector, or **Off** to skip the vision projector entirely.
+
 ## Outputs
 
 - **CLIP**: The loaded text encoder.

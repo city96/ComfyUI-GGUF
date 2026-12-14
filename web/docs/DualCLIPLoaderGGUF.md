@@ -12,10 +12,24 @@ Files can be GGUF or compatible regular text-encoder checkpoints. Select the
 same pair and model type normally used by the equivalent built-in Dual CLIP
 loader.
 
+## Vision projector (mmproj)
+
+Multimodal GGUF text encoders such as Qwen3-VL and Qwen3.5 load their vision
+tower from a separate `mmproj-*.gguf` file.
+
+- **mmproj_name**: Optional. **Auto** (default) matches a sidecar next to each
+  selected encoder by file name. Pick a listed file to load that exact
+  projector for every encoder, or **Off** to skip vision projectors entirely.
+
+When **Auto** finds more than one match for an encoder, the loader logs the
+ambiguity and uses the first one; choose a file explicitly to remove the
+guesswork.
+
 ## Outputs
 
 - **CLIP**: The combined text encoders.
 - **model_name**: Both selected file names, comma-separated, as a `STRING`.
+- **mmproj_name**: The vision projector that was loaded, as a `STRING`. Empty when none was used.
 
 ## Usage
 

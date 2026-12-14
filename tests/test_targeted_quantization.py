@@ -3308,15 +3308,19 @@ class Qwen3VLDetectionMarkerTests(unittest.TestCase):
             matching_mmproj.touch()
             other_variant.touch()
 
+            selections = []
             with mock.patch.object(
                 self.loader,
                 "gguf_sd_loader",
                 return_value=({"v.deepstack.0.norm.weight": torch.ones(8)}, {}),
             ) as sd_loader:
-                mapped = self.loader.gguf_mmproj_loader(str(text_encoder))
+                mapped = self.loader.gguf_mmproj_loader(
+                    str(text_encoder), selection_result=selections
+                )
 
         sd_loader.assert_called_once_with(str(matching_mmproj), is_text_model=True)
         self.assertIn("model.visual.deepstack_merger_list.0.norm.weight", mapped)
+        self.assertEqual(selections[0].name, "mmproj-Qwen3VL-8B-Instruct-F16.gguf")
 
     def test_qwen3vl_mmproj_lookup_rejects_ambiguous_alias_matches(self):
         with TemporaryDirectory() as temp_dir:
@@ -3330,6 +3334,161 @@ class Qwen3VLDetectionMarkerTests(unittest.TestCase):
                     self.loader.gguf_mmproj_loader(str(text_encoder))
 
         sd_loader.assert_not_called()
+
+
+class MmprojSelectionTests(unittest.TestCase):
+    """The optional mmproj selector can pick a sidecar or refuse one entirely."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.loader = load_gguf_loader()
+
+    def _write(self, temp_dir, *names):
+        text_encoder = Path(temp_dir) / "Qwen3.5-4B-Q8_0.gguf"
+        text_encoder.touch()
+        for name in names:
+            (Path(temp_dir) / name).touch()
+        # Not a projector, so it must never be offered as a candidate.
+        (Path(temp_dir) / "Qwen3.5-4B-Q4_K_M.gguf").touch()
+        return str(text_encoder)
+
+    def test_auto_selects_the_name_matched_sidecar(self):
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(
+                temp_dir, "mmproj-Qwen3.5-4B-F16.gguf", "mmproj-Qwen3.5-4B-Q8_0.gguf"
+            )
+            selected = self.loader.resolve_mmproj_sidecar(encoder)
+
+        self.assertEqual(selected.status, "auto")
+        self.assertEqual(selected.name, "mmproj-Qwen3.5-4B-F16.gguf")
+
+    def test_ambiguous_auto_matches_keep_using_the_first_candidate(self):
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(
+                temp_dir, "mmproj-Qwen3.5-4B-F16.gguf", "mmproj-Qwen3.5-4B-Q8_0.gguf"
+            )
+            # Both projectors match, so the historical first-match rule still applies.
+            with self.assertLogs(level="ERROR") as logs:
+                selected = self.loader.resolve_mmproj_sidecar(encoder)
+
+        self.assertEqual(selected.name, "mmproj-Qwen3.5-4B-F16.gguf")
+        self.assertEqual(selected.candidates, ("mmproj-Qwen3.5-4B-F16.gguf", "mmproj-Qwen3.5-4B-Q8_0.gguf"))
+        self.assertTrue(any("Ambiguous mmproj" in message for message in logs.output))
+
+    def test_missing_sidecar_is_reported_without_a_name(self):
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(temp_dir)
+            with self.assertLogs(level="ERROR"):
+                selected = self.loader.resolve_mmproj_sidecar(encoder)
+
+        self.assertFalse(selected.used)
+        self.assertEqual(selected.status, "auto")
+
+    def test_explicit_selection_bypasses_name_matching(self):
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(
+                temp_dir, "mmproj-Qwen3.5-4B-F16.gguf", "mmproj-Qwen3.5-4B-Q8_0.gguf"
+            )
+            selected = self.loader.resolve_mmproj_sidecar(
+                encoder, "mmproj-Qwen3.5-4B-Q8_0.gguf"
+            )
+
+        self.assertEqual(selected.status, "explicit")
+        self.assertEqual(selected.name, "mmproj-Qwen3.5-4B-Q8_0.gguf")
+
+    def test_explicit_selection_outside_the_candidates_is_rejected(self):
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(temp_dir, "mmproj-Qwen3.5-4B-F16.gguf")
+            with self.assertRaisesRegex(FileNotFoundError, "is not a vision projector"):
+                self.loader.resolve_mmproj_sidecar(encoder, "mmproj-Other-Q8_0.gguf")
+
+    def test_off_disables_the_projector_without_reading_the_folder(self):
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(temp_dir, "mmproj-Qwen3.5-4B-F16.gguf")
+            with mock.patch.object(
+                self.loader.os, "listdir", side_effect=AssertionError("must not scan")
+            ):
+                selected = self.loader.resolve_mmproj_sidecar(encoder, self.loader.MMPROJ_SELECTION_DISABLED)
+
+        self.assertFalse(selected.used)
+        self.assertEqual(selected.status, "disabled")
+
+    def test_disabled_selection_loads_no_sidecar(self):
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(temp_dir, "mmproj-Qwen3.5-4B-F16.gguf")
+            selections = []
+            with mock.patch.object(self.loader, "gguf_sd_loader") as sd_loader:
+                mapped = self.loader.gguf_mmproj_loader(
+                    encoder, selection="Off", selection_result=selections
+                )
+
+        self.assertEqual(mapped, {})
+        sd_loader.assert_not_called()
+        self.assertEqual([selection.status for selection in selections], ["disabled"])
+
+    def test_explicit_selection_loads_the_chosen_sidecar(self):
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(
+                temp_dir, "mmproj-Qwen3.5-4B-F16.gguf", "mmproj-Qwen3.5-4B-Q8_0.gguf"
+            )
+            chosen = Path(temp_dir) / "mmproj-Qwen3.5-4B-Q8_0.gguf"
+            selections = []
+            with mock.patch.object(
+                self.loader,
+                "gguf_sd_loader",
+                return_value=({"v.deepstack.0.norm.weight": torch.ones(8)}, {}),
+            ) as sd_loader:
+                mapped = self.loader.gguf_mmproj_loader(
+                    encoder,
+                    selection="mmproj-Qwen3.5-4B-Q8_0.gguf",
+                    selection_result=selections,
+                )
+
+        sd_loader.assert_called_once_with(str(chosen), is_text_model=True)
+        self.assertIn("model.visual.deepstack_merger_list.0.norm.weight", mapped)
+        self.assertEqual(selections[0].name, "mmproj-Qwen3.5-4B-Q8_0.gguf")
+
+    def _qwen35_state_dict(self):
+        return {
+            "model.language_model.embed_tokens.weight": torch.randn(8, 4),
+            "model.language_model.layers.0.input_layernorm.weight": torch.full((4,), 0.25),
+        }
+
+    def test_clip_loader_reports_the_sidecar_it_used(self):
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(
+                temp_dir, "mmproj-Qwen3.5-4B-F16.gguf", "mmproj-Qwen3.5-4B-Q8_0.gguf"
+            )
+            with mock.patch.object(
+                self.loader,
+                "gguf_sd_loader",
+                return_value=(self._qwen35_state_dict(), {"arch_str": "qwen35", "metadata": {}}),
+            ):
+                loaded, extra = self.loader.gguf_clip_loader(
+                    encoder,
+                    mmproj_selection="mmproj-Qwen3.5-4B-Q8_0.gguf",
+                    return_extra=True,
+                )
+
+        self.assertEqual(extra["mmproj"].status, "explicit")
+        self.assertEqual(extra["mmproj"].name, "mmproj-Qwen3.5-4B-Q8_0.gguf")
+
+    def test_clip_loader_reports_no_sidecar_when_disabled(self):
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(temp_dir, "mmproj-Qwen3.5-4B-F16.gguf")
+            with mock.patch.object(
+                self.loader,
+                "gguf_sd_loader",
+                return_value=(self._qwen35_state_dict(), {"arch_str": "qwen35", "metadata": {}}),
+            ) as sd_loader:
+                loaded, extra = self.loader.gguf_clip_loader(
+                    encoder, mmproj_selection="Off", return_extra=True
+                )
+
+        self.assertEqual(extra["mmproj"].status, "disabled")
+        self.assertFalse(extra["mmproj"].used)
+        # Only the text encoder itself was read; the projector was never opened.
+        self.assertEqual(sd_loader.call_count, 1)
 
 
 class Qwen35GGUFLoaderTests(unittest.TestCase):
@@ -6158,7 +6317,10 @@ class Qwen35PreconvertedTextEncoderTests(unittest.TestCase):
         torch.testing.assert_close(loaded[prefix + "linear_attn.A_log"], a_log)
         torch.testing.assert_close(loaded["lm_head.weight"], lm_head)
         # no embedded vision tower, so the mmproj sidecar is consulted like on the llama.cpp path
-        mmproj_loader.assert_called_once_with("qwen35-te-comfy-keys.gguf")
+        # The default selection keeps the historical auto-discovery behavior.
+        mmproj_loader.assert_called_once_with(
+            "qwen35-te-comfy-keys.gguf", selection=None, selection_result=mock.ANY
+        )
 
     def test_embedded_vision_tower_skips_the_mmproj_sidecar(self):
         visual = torch.randn(4, 4)
@@ -6198,6 +6360,141 @@ class Qwen35PreconvertedTextEncoderTests(unittest.TestCase):
         torch.testing.assert_close(loaded["model.language_model.norm.weight"], torch.zeros(4))
 
 
+
+class MmprojLoaderNodeTests(unittest.TestCase):
+    """The GGUF CLIP loaders expose an mmproj selector and report what it loaded."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.nodes = nodes_factory()
+
+    @staticmethod
+    def _selection(name=None, status="explicit"):
+        """A stand-in for loader.MmprojSelection at the node boundary."""
+        return SimpleNamespace(name=name, status=status, used=name is not None)
+
+    def test_mmproj_candidates_only_include_projector_files(self):
+        with mock.patch.object(
+            self.nodes.folder_paths,
+            "get_filename_list",
+            return_value=[
+                "mmproj-Qwen3.5-4B-F16.gguf",
+                "Qwen3.5-4B-Q8_0.gguf",
+                "mmproj-Qwen3VL-8B.safetensors",
+            ],
+        ):
+            options = self.nodes.CLIPLoaderGGUF.get_mmproj_filename_list()
+
+        self.assertEqual(options, ["Auto", "Off", "mmproj-Qwen3.5-4B-F16.gguf"])
+
+    def test_legacy_loader_forwards_the_selection_and_reports_it(self):
+        clip = SimpleNamespace(patcher=SimpleNamespace())
+        with ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(self.nodes, "_resolve_clip_path", side_effect=lambda name: name)
+            )
+            stack.enter_context(mock.patch.object(self.nodes, "GGUFLoadProgress"))
+            clip_loader = stack.enter_context(
+                mock.patch.object(
+                    self.nodes,
+                    "gguf_clip_loader",
+                    return_value=(
+                        {},
+                        {
+                            "arch_str": "qwen35",
+                            "mmproj": self._selection("mmproj-Q8_0.gguf"),
+                        },
+                    ),
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes.CLIPLoaderGGUF, "load_patcher", return_value=clip)
+            )
+            result = self.nodes.CLIPLoaderGGUF().load_clip(
+                "Qwen3.5-4B-Q8_0.gguf", mmproj_name="mmproj-Q8_0.gguf"
+            )
+
+        self.assertEqual(result, (clip, "Qwen3.5-4B-Q8_0.gguf", "mmproj-Q8_0.gguf"))
+        self.assertEqual(clip_loader.call_args.kwargs["mmproj_selection"], "mmproj-Q8_0.gguf")
+
+    def test_legacy_loader_defaults_to_auto_and_reports_no_sidecar(self):
+        clip = SimpleNamespace(patcher=SimpleNamespace())
+        with ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(self.nodes, "_resolve_clip_path", side_effect=lambda name: name)
+            )
+            stack.enter_context(mock.patch.object(self.nodes, "GGUFLoadProgress"))
+            clip_loader = stack.enter_context(
+                mock.patch.object(
+                    self.nodes,
+                    "gguf_clip_loader",
+                    return_value=({}, {"arch_str": "qwen35", "mmproj": None}),
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes.CLIPLoaderGGUF, "load_patcher", return_value=clip)
+            )
+            result = self.nodes.CLIPLoaderGGUF().load_clip("Qwen3.5-4B-Q8_0.gguf")
+
+        # An encoder that never consults a sidecar reports an empty mmproj_name.
+        self.assertEqual(result, (clip, "Qwen3.5-4B-Q8_0.gguf", ""))
+        self.assertIsNone(clip_loader.call_args.kwargs["mmproj_selection"])
+
+    def test_multi_clip_loader_reports_one_mmproj_per_encoder(self):
+        clip = SimpleNamespace(patcher=SimpleNamespace())
+        with ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(self.nodes, "_resolve_clip_path", side_effect=lambda name: name)
+            )
+            stack.enter_context(mock.patch.object(self.nodes, "GGUFLoadProgress"))
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes,
+                    "gguf_clip_loader",
+                    side_effect=[
+                        ({}, {"arch_str": "qwen35", "mmproj": self._selection("mmproj-a.gguf")}),
+                        ({}, {"arch_str": "qwen35", "mmproj": None}),
+                    ],
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes.CLIPLoaderGGUF, "load_patcher", return_value=clip)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    self.nodes.comfy.utils, "load_torch_file", return_value={}
+                )
+            )
+            result = self.nodes.DualCLIPLoaderGGUF().load_clip(
+                "clip-a.gguf", "clip-b.safetensors", "sd3", mmproj_name="Auto"
+            )
+
+        self.assertEqual(result[2], "mmproj-a.gguf")
+
+    def test_dynamic_loader_forwards_the_selection(self):
+        clip = SimpleNamespace(patcher=SimpleNamespace())
+        with ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(self.nodes, "_resolve_clip_path", side_effect=lambda name: name)
+            )
+            dynamic = stack.enter_context(
+                mock.patch.object(
+                    self.nodes,
+                    "_load_dynamic_gguf_clip",
+                    return_value=(clip, ["mmproj-Q8_0.gguf"]),
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(self.nodes, "GGUFLoadProgress")
+            )
+            result = self.nodes.CLIPLoaderGGUFDynamicVRAM().load_clip(
+                "Qwen3.5-4B-Q8_0.gguf", mmproj_name="Off"
+            )
+
+        self.assertEqual(result[2], "mmproj-Q8_0.gguf")
+        self.assertEqual(dynamic.call_args.kwargs["mmproj_name"], "Off")
+
+
 class LoaderModelNameOutputTests(unittest.TestCase):
     """Every loader returns the selected filename as a trailing STRING output."""
 
@@ -6222,6 +6519,18 @@ class LoaderModelNameOutputTests(unittest.TestCase):
         "QuadrupleCLIPLoaderGGUFDynamicVRAM",
     )
 
+    # CLIP loaders append the vision projector they used after model_name.
+    CLIP_NODE_IDS = (
+        "CLIPLoaderGGUF",
+        "CLIPLoaderGGUFDynamicVRAM",
+        "DualCLIPLoaderGGUF",
+        "DualCLIPLoaderGGUFDynamicVRAM",
+        "TripleCLIPLoaderGGUF",
+        "TripleCLIPLoaderGGUFDynamicVRAM",
+        "QuadrupleCLIPLoaderGGUF",
+        "QuadrupleCLIPLoaderGGUFDynamicVRAM",
+    )
+
     def test_every_loader_declares_model_name_after_its_payloads(self):
         self.assertEqual(set(self.LOADER_NODE_IDS), set(self.nodes.NODE_CLASS_MAPPINGS) - {"TargetedQuantizationGGUF"})
         for node_id in self.LOADER_NODE_IDS:
@@ -6231,7 +6540,24 @@ class LoaderModelNameOutputTests(unittest.TestCase):
                 return_names = getattr(node_class, "RETURN_NAMES", return_types)
                 self.assertEqual(len(return_names), len(return_types))
                 self.assertEqual(return_types[-1], "STRING")
-                self.assertEqual(return_names[-1], "model_name")
+                if node_id in self.CLIP_NODE_IDS:
+                    self.assertEqual(return_types[-2], "STRING")
+                    self.assertEqual(return_names[-2], "model_name")
+                    self.assertEqual(return_names[-1], "mmproj_name")
+                else:
+                    self.assertEqual(return_names[-1], "model_name")
+
+    def test_clip_loaders_declare_mmproj_name_after_model_name(self):
+        for node_id in self.CLIP_NODE_IDS:
+            with self.subTest(node=node_id):
+                node_class = self.nodes.NODE_CLASS_MAPPINGS[node_id]
+                self.assertEqual(node_class.RETURN_NAMES[-1], "mmproj_name")
+                inputs = node_class.INPUT_TYPES()
+                self.assertIn("mmproj_name", inputs["optional"])
+                options, config = inputs["optional"]["mmproj_name"]
+                self.assertEqual(config["default"], self.nodes.MMPROJ_SELECTION_AUTO)
+                self.assertEqual(options[0], self.nodes.MMPROJ_SELECTION_AUTO)
+                self.assertEqual(options[1], self.nodes.MMPROJ_SELECTION_DISABLED)
 
     def _loader_name(self, *names):
         return ", ".join(names)
@@ -6303,14 +6629,19 @@ class LoaderModelNameOutputTests(unittest.TestCase):
                 )
             )
             stack.enter_context(
-                mock.patch.object(self.nodes.CLIPLoaderGGUF, "load_data", return_value=[{}])
+                mock.patch.object(
+                    self.nodes.CLIPLoaderGGUF, "load_data", return_value=([{}], [""])
+                )
             )
             stack.enter_context(
                 mock.patch.object(self.nodes.CLIPLoaderGGUF, "load_patcher", return_value=clip)
             )
-            loaded, model_name = self.nodes.CLIPLoaderGGUF().load_clip("t5-v1_1-xxl-Q8_0.gguf")
+            loaded, model_name, mmproj_name = self.nodes.CLIPLoaderGGUF().load_clip(
+                "t5-v1_1-xxl-Q8_0.gguf"
+            )
         self.assertIs(loaded, clip)
         self.assertEqual(model_name, "t5-v1_1-xxl-Q8_0.gguf")
+        self.assertEqual(mmproj_name, "")
 
     def test_multi_clip_loader_joins_selected_filenames(self):
         clip = SimpleNamespace(patcher=SimpleNamespace())
@@ -6320,14 +6651,17 @@ class LoaderModelNameOutputTests(unittest.TestCase):
                 mock.patch.object(self.nodes, "_resolve_clip_path", side_effect=lambda name: name)
             )
             stack.enter_context(
-                mock.patch.object(self.nodes.CLIPLoaderGGUF, "load_data", return_value=[{}] * 4)
+                mock.patch.object(
+                    self.nodes.CLIPLoaderGGUF, "load_data", return_value=([{}] * 4, [""] * 4)
+                )
             )
             stack.enter_context(
                 mock.patch.object(self.nodes.CLIPLoaderGGUF, "load_patcher", return_value=clip)
             )
-            loaded, model_name = self.nodes.QuadrupleCLIPLoaderGGUF().load_clip(*names)
+            loaded, model_name, mmproj_name = self.nodes.QuadrupleCLIPLoaderGGUF().load_clip(*names)
         self.assertIs(loaded, clip)
         self.assertEqual(model_name, self._loader_name(*names))
+        self.assertEqual(mmproj_name, "")
 
     def test_dynamic_multi_clip_loader_joins_selected_filenames(self):
         clip = SimpleNamespace(patcher=SimpleNamespace())
@@ -6337,13 +6671,16 @@ class LoaderModelNameOutputTests(unittest.TestCase):
                 mock.patch.object(self.nodes, "_resolve_clip_path", side_effect=lambda name: name)
             )
             stack.enter_context(
-                mock.patch.object(self.nodes, "_load_dynamic_gguf_clip", return_value=clip)
+                mock.patch.object(
+                    self.nodes, "_load_dynamic_gguf_clip", return_value=(clip, ["", ""])
+                )
             )
-            loaded, model_name = self.nodes.DualCLIPLoaderGGUFDynamicVRAM().load_clip(
+            loaded, model_name, mmproj_name = self.nodes.DualCLIPLoaderGGUFDynamicVRAM().load_clip(
                 *names, type="sd3"
             )
         self.assertIs(loaded, clip)
         self.assertEqual(model_name, self._loader_name(*names))
+        self.assertEqual(mmproj_name, "")
 
     def test_lora_import_returns_selected_filename(self):
         model, clip, patched_model, patched_clip = (SimpleNamespace() for _ in range(4))
