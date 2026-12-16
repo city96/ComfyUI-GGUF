@@ -3839,17 +3839,53 @@ class Gemma4GGUFLoaderTests(unittest.TestCase):
         tokenizer_json = self.loader.gemma4_tokenizer_json(
             ["<pad>", "<eos>", "<bos>", "<unk>", "hello", "\u2581world"],
             ["h e", "he llo"],
-            [3, 3, 3, 3, 1, 1],
+            [3, 1, 3, 3, 1, 1],
         )
         tokenizer = json.loads(bytes(tokenizer_json.tolist()))
 
         self.assertEqual(tokenizer["model"]["type"], "BPE")
         self.assertEqual(tokenizer["model"]["vocab"]["hello"], 4)
-        self.assertEqual(tokenizer["pre_tokenizer"]["type"], "Metaspace")
+        self.assertTrue(tokenizer["model"]["byte_fallback"])
+        self.assertEqual(tokenizer["normalizer"]["type"], "Replace")
+        self.assertEqual(tokenizer["pre_tokenizer"]["type"], "Split")
+        # llama.cpp marks <eos> as a normal token; Gemma 4's tokenizer.json keeps it special.
         self.assertEqual(
             [token["content"] for token in tokenizer["added_tokens"]],
             ["<pad>", "<eos>", "<bos>", "<unk>"],
         )
+
+    @staticmethod
+    def _tiny_gemma4_vocab():
+        tokens = ["<pad>", "<eos>", "<bos>", "<unk>", "<|channel>"]
+        token_types = [3, 1, 3, 3, 4]
+        tokens += [f"<0x{value:02X}>" for value in range(256)]
+        token_types += [6] * 256
+        words = ["\u2581", "\u2581\u2581", "\u2581\u2581\u2581", "a", "b", "\u2581b", "\t"]
+        tokens += words
+        token_types += [1] * len(words)
+        merges = ["\u2581 \u2581", "\u2581\u2581 \u2581", "\u2581 b"]
+        return tokens, merges, token_types
+
+    def test_gemma4_tokenizer_matches_hf_pipeline_for_spaces_bytes_and_specials(self):
+        from tokenizers import Tokenizer
+
+        tokens, merges, token_types = self._tiny_gemma4_vocab()
+        tokenizer = Tokenizer.from_str(
+            bytes(self.loader.gemma4_tokenizer_json(tokens, merges, token_types).tolist()).decode("utf-8")
+        )
+        ids = {token: index for index, token in enumerate(tokens)}
+
+        def encode(text):
+            return tokenizer.encode(text, add_special_tokens=False).ids
+
+        # Runs of spaces use the multi-space vocabulary entries, as in tokenizer.json.
+        self.assertEqual(encode("a   b"), [ids["a"], ids["\u2581\u2581\u2581"], ids["b"]])
+        self.assertEqual(encode("a\tb"), [ids["a"], ids["\t"], ids["b"]])
+        # Characters without a vocabulary entry fall back to UTF-8 byte tokens, not <unk>.
+        self.assertEqual(encode("\u00e9"), [ids["<0xC3>"], ids["<0xA9>"]])
+        # Special and user-defined tokens stay whole.
+        self.assertEqual(encode("a<eos><|channel>"), [ids["a"], ids["<eos>"], ids["<|channel>"]])
+        self.assertEqual(tokenizer.decode(encode("a   b\u00e9"), skip_special_tokens=False), "a   b\u00e9")
 
     def test_e4b_layout_is_detected_by_installed_comfyui(self):
         state_dict = {

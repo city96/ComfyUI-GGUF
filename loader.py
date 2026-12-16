@@ -1026,6 +1026,10 @@ def gguf_gemma3_tokenizer_loader(path):
     del reader
     return torch.ByteTensor(list(spm.SerializeToString()))
 
+# GGUF token types that Gemma 4's tokenizer.json lists as special added tokens:
+# CONTROL (3) and USER_DEFINED (4, e.g. <|channel>, <|tool_call>).
+GEMMA4_ADDED_TOKEN_TYPES = (3, 4)
+
 def gemma4_tokenizer_json(tokens, merges, token_types):
     if not tokens or not merges or not token_types:
         raise ValueError("Missing Gemma 4 tokenizer metadata")
@@ -1033,6 +1037,10 @@ def gemma4_tokenizer_json(tokens, merges, token_types):
         raise ValueError("Gemma 4 tokenizer token and token-type counts differ")
 
     # Gemma 4 stores its BPE vocabulary in standard GGUF token and merge fields.
+    # The pipeline mirrors Gemma 4's Hugging Face tokenizer.json: spaces become
+    # U+2581 in the normalizer and the pre-tokenizer splits after each of them,
+    # so runs of spaces reach the multi-space vocabulary entries; characters
+    # without a vocabulary entry fall back to the <0x..> byte tokens.
     data = {
         "version": "1.0",
         "truncation": None,
@@ -1048,21 +1056,29 @@ def gemma4_tokenizer_json(tokens, merges, token_types):
                 "special": True,
             }
             for index, (token, token_type) in enumerate(zip(tokens, token_types))
-            if token_type == 3
+            # llama.cpp stores <eos> (id 1) as a normal token; tokenizer.json keeps
+            # it special. The GGUF eos_token_id of instruction-tuned files is <turn|>.
+            if token_type in GEMMA4_ADDED_TOKEN_TYPES or token == "<eos>"
         ],
-        "normalizer": None,
+        "normalizer": {
+            "type": "Replace",
+            "pattern": {"String": " "},
+            "content": "\u2581",
+        },
         "pre_tokenizer": {
-            "type": "Metaspace",
-            "replacement": "\u2581",
-            "prepend_scheme": "never",
-            "split": True,
+            "type": "Split",
+            "pattern": {"String": " "},
+            "behavior": "MergedWithPrevious",
+            "invert": False,
         },
         "post_processor": None,
         "decoder": {
-            "type": "Metaspace",
-            "replacement": "\u2581",
-            "prepend_scheme": "never",
-            "split": True,
+            "type": "Sequence",
+            "decoders": [
+                {"type": "Replace", "pattern": {"String": "\u2581"}, "content": " "},
+                {"type": "ByteFallback"},
+                {"type": "Fuse"},
+            ],
         },
         "model": {
             "type": "BPE",
@@ -1070,8 +1086,8 @@ def gemma4_tokenizer_json(tokens, merges, token_types):
             "unk_token": "<unk>",
             "continuing_subword_prefix": None,
             "end_of_word_suffix": None,
-            "fuse_unk": False,
-            "byte_fallback": False,
+            "fuse_unk": True,
+            "byte_fallback": True,
             "ignore_merges": False,
             "vocab": {token: index for index, token in enumerate(tokens)},
             "merges": list(merges),
