@@ -6380,3 +6380,45 @@ class LoaderModelNameOutputTests(unittest.TestCase):
         stack.enter_context(
             mock.patch.object(self.nodes.GGUFModelPatcher, "clone", return_value=patcher)
         )
+
+
+class MmapReleaseTests(unittest.TestCase):
+    def test_detach_from_mmap_copies_offloaded_ggml_tensors_on_the_cpu(self):
+        nodes_module = nodes_factory()
+        ops_module = ops_module_factory()
+        packed = gguf.quants.quantize(
+            np.ones((4, 32), dtype=np.float32), gguf.GGMLQuantizationType.Q4_0
+        )
+        with TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "weights.bin")
+            mapped = np.memmap(path, dtype=packed.dtype, mode="w+", shape=packed.shape)
+            mapped[:] = packed
+            mapped.flush()
+            source = torch.from_numpy(np.memmap(path, dtype=packed.dtype, mode="r+", shape=packed.shape))
+            layer = ops_module.GGMLOps().Linear(32, 4, bias=False, device="cpu", dtype=torch.float16)
+            layer.weight = torch.nn.Parameter(
+                ops_module.GGMLTensor(source, tensor_type=gguf.GGMLQuantizationType.Q4_0, tensor_shape=(4, 32)),
+                requires_grad=False,
+            )
+            parameter = layer.weight
+            mapped_ptr = source.untyped_storage().data_ptr()
+
+            nodes_module._detach_from_mmap(layer, torch.device("cpu"))
+
+            self.assertIs(layer.weight, parameter)
+            self.assertEqual(layer.weight.device, torch.device("cpu"))
+            self.assertNotEqual(layer.weight.untyped_storage().data_ptr(), mapped_ptr)
+            self.assertEqual(layer.weight.tensor_type, gguf.GGMLQuantizationType.Q4_0)
+            self.assertEqual(tuple(layer.weight.tensor_shape), (4, 32))
+            self.assertTrue(torch.equal(layer.weight.as_subclass(torch.Tensor), torch.from_numpy(packed)))
+            del source, mapped
+
+    def test_detach_from_mmap_leaves_tensors_on_other_devices_alone(self):
+        nodes_module = nodes_factory()
+        layer = torch.nn.Linear(4, 4)
+        pointers = [p.untyped_storage().data_ptr() for p in layer.parameters()]
+
+        nodes_module._detach_from_mmap(layer, torch.device("meta"))
+
+        self.assertEqual([p.untyped_storage().data_ptr() for p in layer.parameters()], pointers)
+        self.assertEqual({p.device for p in layer.parameters()}, {torch.device("cpu")})

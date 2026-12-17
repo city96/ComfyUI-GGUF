@@ -101,6 +101,18 @@ class GGUFLoadProgress:
         self.completed += self.path_totals[path]
         self.pbar.update_absolute(self.completed, self.total)
 
+def _detach_from_mmap(module, device):
+    """Give a module's tensors on `device` their own memory so the GGUF mmap can be released.
+
+    The copy stays on `device` and goes through the tensors' own .to(), which keeps the
+    GGMLTensor metadata. This used to be module.to(load_device).to(offload_device): a round
+    trip through VRAM for every linked module in the middle of a model load. On ROCm with
+    ComfyUI's async weight offload that round trip was followed by a GPU memory fault in the
+    first forward pass (issue #48).
+    """
+    module._apply(lambda t: t.to(device, copy=True) if t.device == device else t)
+
+
 class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
     patch_on_device = False
 
@@ -254,8 +266,7 @@ class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
     def pin_weight_to_device(self, key):
         op_key = key.rsplit('.', 1)[0]
         if not self.mmap_released and op_key in self.named_modules_to_munmap:
-            # TODO: possible to OOM, find better way to detach
-            self.named_modules_to_munmap[op_key].to(self.load_device).to(self.offload_device)
+            _detach_from_mmap(self.named_modules_to_munmap[op_key], self.offload_device)
             del self.named_modules_to_munmap[op_key]
         super().pin_weight_to_device(key)
 
@@ -303,8 +314,7 @@ class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
             if linked and self.load_device != self.offload_device:
                 logging.info(f"Attempting to release mmap ({len(linked)})")
                 for n, m in linked:
-                    # TODO: possible to OOM, find better way to detach
-                    m.to(self.load_device).to(self.offload_device)
+                    _detach_from_mmap(m, self.offload_device)
             self.mmap_released = True
             self.named_modules_to_munmap = {}
 
