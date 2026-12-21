@@ -3318,7 +3318,7 @@ class Qwen3VLDetectionMarkerTests(unittest.TestCase):
                     str(text_encoder), selection_result=selections
                 )
 
-        sd_loader.assert_called_once_with(str(matching_mmproj), is_text_model=True)
+        sd_loader.assert_called_once_with(str(matching_mmproj), is_text_model=True, dynamic=False)
         self.assertIn("model.visual.deepstack_merger_list.0.norm.weight", mapped)
         self.assertEqual(selections[0].name, "mmproj-Qwen3VL-8B-Instruct-F16.gguf")
 
@@ -3477,7 +3477,7 @@ class MmprojSelectionTests(unittest.TestCase):
                     selection_result=selections,
                 )
 
-        sd_loader.assert_called_once_with(str(chosen), is_text_model=True)
+        sd_loader.assert_called_once_with(str(chosen), is_text_model=True, dynamic=False)
         self.assertIn("model.visual.deepstack_merger_list.0.norm.weight", mapped)
         self.assertEqual(selections[0].name, "mmproj-Qwen3.5-4B-Q8_0.gguf")
 
@@ -3591,11 +3591,142 @@ class MmprojSelectionTests(unittest.TestCase):
 
         # The loader must receive the absolute path as-is, not a double-joined
         # encoder_dir/projector path.
-        sd_loader.assert_called_once_with(str(projector), is_text_model=True)
+        sd_loader.assert_called_once_with(str(projector), is_text_model=True, dynamic=False)
         self.assertEqual(selections[0].status, "explicit")
         self.assertEqual(selections[0].name, str(projector))
         self.assertIn("model.visual.deepstack_merger_list.0.norm.weight", mapped)
 
+
+
+class MmprojDynamicForwardingTests(unittest.TestCase):
+    """Regression coverage for issues #31/#44: dynamic CLIP loads must forward
+    the dynamic flag to the mmproj vision file. Otherwise the LM stages as
+    comfy_kitchen QuantizedTensor while the vision tower stages as legacy
+    GGMLTensor, and image-edit encoding gathers visual attention weights
+    (e.g. a Q8_0 [1280, 1280] projector) as dense fp16, crashing in
+    interpret_gathered_like with
+    "shape '[1280, 1280]' is invalid for input of size 870400"."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.loader = load_gguf_loader()
+
+    def _encoder_with_mmproj(self, temp_dir):
+        text_encoder = Path(temp_dir) / "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"
+        mmproj = Path(temp_dir) / "Qwen2.5-VL-7B-Instruct-mmproj-F16.gguf"
+        text_encoder.touch()
+        mmproj.touch()
+        return text_encoder, mmproj
+
+    def _split_qkv_projector(self):
+        # Qwen2.5-VL style sidecar: split Q/K/V projections that the loader
+        # recombines into a fused attn.qkv weight.
+        return {
+            "v.blk.0.attn_q.weight": torch.ones(4, 4),
+            "v.blk.0.attn_k.weight": torch.full((4, 4), 2.0),
+            "v.blk.0.attn_v.weight": torch.full((4, 4), 3.0),
+            "v.blk.0.attn_q.bias": torch.zeros(4),
+            "v.blk.0.attn_k.bias": torch.zeros(4),
+            "v.blk.0.attn_v.bias": torch.zeros(4),
+        }
+
+    def test_mmproj_loader_forwards_dynamic_to_sd_loader(self):
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                with TemporaryDirectory() as temp_dir:
+                    text_encoder, mmproj = self._encoder_with_mmproj(temp_dir)
+                    with mock.patch.object(
+                        self.loader,
+                        "gguf_sd_loader",
+                        return_value=({"v.deepstack.0.norm.weight": torch.ones(8)}, {}),
+                    ) as sd_loader:
+                        self.loader.gguf_mmproj_loader(
+                            str(text_encoder), dynamic=dynamic
+                        )
+
+                    sd_loader.assert_called_once_with(
+                        str(mmproj), is_text_model=True, dynamic=dynamic
+                    )
+
+    def test_clip_loader_forwards_dynamic_to_mmproj(self):
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                with TemporaryDirectory() as temp_dir:
+                    text_encoder, mmproj = self._encoder_with_mmproj(temp_dir)
+                    calls = []
+
+                    def fake_sd_loader(path, is_text_model=False, dynamic=False,
+                                       progress_callback=None):
+                        calls.append((str(path), dynamic))
+                        if str(path) == str(mmproj):
+                            return (self._split_qkv_projector(), {})
+                        return (
+                            {
+                                "model.layers.0.input_layernorm.weight": torch.zeros(3584),
+                            },
+                            {"arch_str": "qwen2vl", "metadata": {}},
+                        )
+
+                    with mock.patch.object(
+                        self.loader, "gguf_sd_loader", side_effect=fake_sd_loader
+                    ):
+                        state_dict = self.loader.gguf_clip_loader(
+                            str(text_encoder), dynamic=dynamic
+                        )
+
+                    mmproj_calls = [call for call in calls if call[0] == str(mmproj)]
+                    self.assertEqual(len(mmproj_calls), 1)
+                    self.assertEqual(mmproj_calls[0][1], dynamic)
+                    fused = state_dict["visual.blocks.0.attn.qkv.weight"]
+                    self.assertEqual(tuple(fused.shape), (12, 4))
+
+    def test_materialize_vision_tensor_handles_dynamic_quantized(self):
+        class FakeQuantized:
+            def __init__(self):
+                self._params = SimpleNamespace(tensor_type="Q8_0")
+
+            def dequantize(self):
+                return torch.ones(2, 2)
+
+        materialized = self.loader._materialize_vision_tensor(
+            FakeQuantized(), torch.float16
+        )
+        self.assertTrue(torch.is_tensor(materialized))
+        self.assertEqual(materialized.dtype, torch.float16)
+        self.assertTrue(torch.equal(materialized, torch.ones(2, 2, dtype=torch.float16)))
+
+        dense = torch.ones(2, 2)
+        self.assertTrue(
+            torch.equal(self.loader._materialize_vision_tensor(dense, None), dense)
+        )
+
+    def test_mmproj_dynamic_split_qkv_materializes_quantized_inputs(self):
+        class FakeQuantized:
+            def __init__(self, value):
+                self._params = SimpleNamespace(tensor_type="Q8_0")
+                self._value = value
+
+            def dequantize(self):
+                return self._value
+
+        with TemporaryDirectory() as temp_dir:
+            text_encoder, _ = self._encoder_with_mmproj(temp_dir)
+            split = {
+                key: FakeQuantized(value)
+                for key, value in self._split_qkv_projector().items()
+            }
+            with mock.patch.object(
+                self.loader, "gguf_sd_loader", return_value=(split, {})
+            ):
+                mapped = self.loader.gguf_mmproj_loader(
+                    str(text_encoder), dynamic=True
+                )
+
+        fused = mapped["visual.blocks.0.attn.qkv.weight"]
+        self.assertEqual(tuple(fused.shape), (12, 4))
+        self.assertTrue(torch.allclose(fused[:4].float(), torch.ones(4, 4)))
+        self.assertTrue(torch.allclose(fused[4:8].float(), torch.full((4, 4), 2.0)))
+        self.assertTrue(torch.allclose(fused[8:].float(), torch.full((4, 4), 3.0)))
 
 
 class Qwen35GGUFLoaderTests(unittest.TestCase):
@@ -6426,7 +6557,7 @@ class Qwen35PreconvertedTextEncoderTests(unittest.TestCase):
         # no embedded vision tower, so the mmproj sidecar is consulted like on the llama.cpp path
         # The default selection keeps the historical auto-discovery behavior.
         mmproj_loader.assert_called_once_with(
-            "qwen35-te-comfy-keys.gguf", selection=None, selection_result=mock.ANY
+            "qwen35-te-comfy-keys.gguf", selection=None, selection_result=mock.ANY, dynamic=False
         )
 
     def test_embedded_vision_tower_skips_the_mmproj_sidecar(self):
