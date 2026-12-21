@@ -3,6 +3,7 @@ import torch
 import logging
 import inspect
 import collections
+import dataclasses
 
 import nodes
 import comfy.sd
@@ -14,7 +15,7 @@ import comfy.model_patcher
 import comfy.model_management
 import folder_paths
 
-from .ops import GGMLOps, GGMLTensor, move_patch_to_device, can_use_dynamic_vram, convert_sd_for_dynamic_vram, resolve_use_triton, get_ggml_ops, _is_ggml_qt, _fused_ggml_gemv
+from .ops import GGMLOps, GGMLTensor, move_patch_to_device, can_use_dynamic_vram, convert_sd_for_dynamic_vram, resolve_use_triton, get_ggml_ops, _is_ggml_qt, _fused_ggml_gemv, QuantizedTensor
 from .loader import gguf_sd_loader, gguf_clip_loader
 from .dequant import is_quantized, is_torch_compatible
 
@@ -314,6 +315,19 @@ def _patch_gguf_logits(cond_stage_model):
             return _fast_logits
 
         m.logits = _make_fast_logits(inner, orig_logits)
+        # Qwen3.5 MTP verify_logits() calls CastBiasWeightContext(lm_head, x) directly
+        # with x in bfloat16; align lm_head orig_dtype so it stays quantized and hits
+        # _ggml_aten_linear instead of dequantizing 2+ GB per draft/verify step.
+        if getattr(m, "mtp", None) is not None and hasattr(inner, "lm_head"):
+            head_w = getattr(inner.lm_head, "weight", None)
+            if _is_ggml_qt(head_w) and QuantizedTensor is not None:
+                dev = comfy.model_management.text_encoder_device()
+                mtp_dt = torch.bfloat16 if comfy.model_management.should_use_bf16(dev) else torch.float32
+                if head_w.dtype != mtp_dt:
+                    new_params = dataclasses.replace(head_w._params, orig_dtype=mtp_dt)
+                    inner.lm_head.weight = torch.nn.Parameter(
+                        QuantizedTensor(head_w._qdata, "GGMLLayout", new_params), requires_grad=False
+                    )
 
 
 def _enable_llama_cuda_graphs(cond_stage_model):

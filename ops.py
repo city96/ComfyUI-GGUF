@@ -91,6 +91,22 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
             out = _fused_ggml_gemv(input_t, weight_t, bias=bias_t)
             if out is not None:
                 return out
+            # For huge vocab heads (e.g. MTP verify M=2..8 on 248k lm_head), run
+            # per-token fused GEMV to avoid a 2-4 GB dense dequant + VBAR eviction.
+            oshape = weight_t._params.orig_shape
+            if len(oshape) == 2 and oshape[0] >= 65536 and input_t.shape[-1] == oshape[1]:
+                m = input_t.numel() // oshape[1]
+                if 2 <= m <= 8:
+                    flat = input_t.reshape(m, oshape[1])
+                    rows = []
+                    for i in range(m):
+                        r = _fused_ggml_gemv(flat[i:i + 1], weight_t, bias=bias_t)
+                        if r is None:
+                            rows = None
+                            break
+                        rows.append(r)
+                    if rows is not None:
+                        return torch.cat(rows, dim=0).reshape(*input_t.shape[:-1], oshape[0])
         return QuantizedTensor._dequant_and_fallback(torch.ops.aten.linear.default, args, kwargs)
 else:
     GGMLLayout = None
@@ -396,7 +412,12 @@ class GGMLOps(comfy.ops.manual_cast):
 
         def forward_comfy_cast_weights(self, input):
             if (
-                input.numel() == self.in_features
+                input.shape[-1] == self.in_features
+                and (input.numel() == self.in_features or (
+                    _is_ggml_qt(self.weight)
+                    and self.weight._params.tensor_type == gguf.GGMLQuantizationType.Q8_0
+                    and 2 <= (input.numel() // self.in_features) <= 8
+                ))
                 and _is_ggml_qt(self.weight)
                 and self.weight._params.use_triton
             ):
