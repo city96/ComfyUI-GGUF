@@ -254,6 +254,22 @@ def _unsupported_gguf_generate(*args, **kwargs):
     )
 
 
+def _enable_llama_cuda_graphs(cond_stage_model):
+    """Enable ComfyUI's built-in FixedKV + CUDA graph capture on Llama2_-based
+    text encoders (e.g. Qwen3-4B) that have init_decode_buffers() but default
+    graph_dynamic_vbar_blocks=False in core."""
+    for m in cond_stage_model.modules():
+        if (
+            hasattr(m, "init_decode_buffers")
+            and hasattr(m, "graph_dynamic_vbar_blocks")
+            and not m.graph_dynamic_vbar_blocks
+            and not getattr(getattr(m, "config", None), "sliding_window", None)
+        ):
+            m.fixed_kv = True
+            m.graph_dynamic_vbar_blocks = True
+            m.prefetch_dynamic_vbars = True
+
+
 class CLIPLoaderGGUF:
     @classmethod
     def INPUT_TYPES(s):
@@ -315,7 +331,9 @@ class CLIPLoaderGGUF:
             },
             embedding_directory = folder_paths.get_folder_paths("embeddings"),
         )
-        if not (can_use_dynamic_vram() and getattr(clip.patcher, "is_dynamic", lambda: False)()):
+        if can_use_dynamic_vram() and getattr(clip.patcher, "is_dynamic", lambda: False)():
+            _enable_llama_cuda_graphs(clip.cond_stage_model)
+        else:
             clip.patcher = GGUFModelPatcher.clone(clip.patcher)
             clip.cond_stage_model.generate = _unsupported_gguf_generate
         return clip
