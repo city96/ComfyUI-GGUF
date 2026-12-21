@@ -1158,6 +1158,29 @@ def _resolve_clip_path(clip_name):
     return path
 
 
+def _resolve_mmproj_selection(mmproj_name):
+    """Resolve an explicit mmproj dropdown entry to its absolute path.
+
+    The dropdown lists files relative to the registered model directories,
+    but ``resolve_mmproj_sidecar`` validates relative selections against each
+    encoder's directory. Resolve against the model directory here so the same
+    file is loaded regardless of where the encoder sits. Auto and Off pass
+    through unchanged; unresolvable names are returned as-is so the downstream
+    validation produces the error.
+    """
+    if not mmproj_name:
+        return mmproj_name
+    stripped = mmproj_name.strip()
+    if stripped.lower() in (MMPROJ_SELECTION_AUTO.lower(), MMPROJ_SELECTION_DISABLED.lower()):
+        return mmproj_name
+    if os.path.isabs(mmproj_name):
+        return mmproj_name
+    path = folder_paths.get_full_path("clip_gguf", mmproj_name)
+    if path is None:
+        path = folder_paths.get_full_path("clip", mmproj_name)
+    return path if path is not None else mmproj_name
+
+
 def _mmproj_output_name(extra):
     """The mmproj file name a CLIP load used, or an empty string when none was."""
     selection = (extra or {}).get("mmproj")
@@ -1210,6 +1233,7 @@ class CLIPLoaderGGUF:
         return [MMPROJ_SELECTION_AUTO, MMPROJ_SELECTION_DISABLED] + sorted(files)
 
     def load_data(self, ckpt_paths, mmproj_name=None):
+        mmproj_name = _resolve_mmproj_selection(mmproj_name)
         clip_data = []
         mmproj_names = []
         progress = GGUFLoadProgress(ckpt_paths)
@@ -1366,6 +1390,7 @@ def _load_dynamic_gguf_clip(
 ):
     if not disable_dynamic:
         _require_dynamic_vram()
+    mmproj_name = _resolve_mmproj_selection(mmproj_name)
     progress = progress or GGUFLoadProgress(clip_paths)
     clip_data = []
     mmproj_names = []

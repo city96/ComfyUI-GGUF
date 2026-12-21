@@ -866,8 +866,20 @@ def resolve_mmproj_sidecar(text_encoder_path, selection=MMPROJ_SELECTION_AUTO):
 
     if requested.strip().lower() != MMPROJ_SELECTION_AUTO.lower():
         # An explicit selection is never name-matched, so it stays unambiguous.
+        if os.path.isabs(requested):
+            # Absolute path already resolved against the registered model
+            # directory by the caller. Validate the file itself rather than
+            # requiring a copy next to every encoder.
+            if not os.path.isfile(requested) or not is_mmproj_filename(requested):
+                raise FileNotFoundError(
+                    f"The selected mmproj '{requested}' does not exist or is not "
+                    f"a vision projector (.gguf) file."
+                )
+            return MmprojSelection("explicit", name=requested)
+
+        # Relative selection: looked up next to the encoder (root-level behavior).
         candidates = list_mmproj_sidecars(text_encoder_path)
-        resolved = requested if os.path.isabs(requested) else os.path.join(root, requested)
+        resolved = os.path.join(root, requested)
         if os.path.basename(resolved) not in candidates:
             raise FileNotFoundError(
                 f"The selected mmproj '{requested}' is not a vision projector next to "

@@ -3490,6 +3490,80 @@ class MmprojSelectionTests(unittest.TestCase):
         # Only the text encoder itself was read; the projector was never opened.
         self.assertEqual(sd_loader.call_count, 1)
 
+    def test_explicit_absolute_path_loads_from_a_different_directory(self):
+        """An absolute path resolves regardless of the encoder's directory.
+
+        The dropdown forwards paths relative to the registered model directory;
+        nodes.py resolves them to absolute paths before they reach here. The
+        projector must load even when it sits in a different directory than
+        the encoder (e.g. encoder in qwen/, projector at the model root).
+        """
+        with TemporaryDirectory() as temp_dir:
+            encoder_dir = Path(temp_dir) / "qwen"
+            encoder_dir.mkdir()
+            encoder = encoder_dir / "Qwen3.5-4B-Q8_0.gguf"
+            encoder.touch()
+            # Projector at the model root, NOT next to the encoder.
+            projector = Path(temp_dir) / "mmproj-Qwen3.5-4B-F16.gguf"
+            projector.touch()
+
+            selected = self.loader.resolve_mmproj_sidecar(
+                str(encoder), str(projector)
+            )
+
+        self.assertEqual(selected.status, "explicit")
+        self.assertEqual(selected.name, str(projector))
+
+    def test_explicit_absolute_path_nonexistent_file_is_rejected(self):
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(temp_dir, "mmproj-Qwen3.5-4B-F16.gguf")
+            missing = str(Path(temp_dir) / "mmproj-DOES-NOT-EXIST.gguf")
+            with self.assertRaisesRegex(FileNotFoundError, "does not exist"):
+                self.loader.resolve_mmproj_sidecar(encoder, missing)
+
+    def test_explicit_absolute_path_non_mmproj_file_is_rejected(self):
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(temp_dir)
+            not_mmproj = Path(temp_dir) / "Qwen3.5-4B-Q4_K_M.gguf"
+            not_mmproj.touch()
+            with self.assertRaisesRegex(FileNotFoundError, "does not exist or is not"):
+                self.loader.resolve_mmproj_sidecar(encoder, str(not_mmproj))
+
+    def test_explicit_absolute_path_loads_in_gguf_mmproj_loader(self):
+        """End-to-end: gguf_mmproj_loader loads an absolute-path projector
+        that is not next to the encoder, without double-joining directories.
+        """
+        with TemporaryDirectory() as temp_dir:
+            encoder_dir = Path(temp_dir) / "qwen"
+            encoder_dir.mkdir()
+            encoder = encoder_dir / "Qwen3.5-4B-Q8_0.gguf"
+            encoder.touch()
+            # Projector in a completely different directory.
+            proj_dir = Path(temp_dir) / "projectors"
+            proj_dir.mkdir()
+            projector = proj_dir / "mmproj-Qwen3.5-4B-F16.gguf"
+            projector.touch()
+
+            selections = []
+            with mock.patch.object(
+                self.loader,
+                "gguf_sd_loader",
+                return_value=({"v.deepstack.0.norm.weight": torch.ones(8)}, {}),
+            ) as sd_loader:
+                mapped = self.loader.gguf_mmproj_loader(
+                    str(encoder),
+                    selection=str(projector),
+                    selection_result=selections,
+                )
+
+        # The loader must receive the absolute path as-is, not a double-joined
+        # encoder_dir/projector path.
+        sd_loader.assert_called_once_with(str(projector), is_text_model=True)
+        self.assertEqual(selections[0].status, "explicit")
+        self.assertEqual(selections[0].name, str(projector))
+        self.assertIn("model.visual.deepstack_merger_list.0.norm.weight", mapped)
+
+
 
 class Qwen35GGUFLoaderTests(unittest.TestCase):
     @classmethod
