@@ -31,10 +31,13 @@ from .ops import (
     move_patch_to_device,
 )
 from .loader import (
+    MMPROJ_SELECTION_AUTO,
+    MMPROJ_SELECTION_DISABLED,
     device_supports_bf16,
     gguf_sd_loader,
     gguf_clip_loader,
     gguf_tensor_count,
+    is_mmproj_filename,
 )
 from .dequant import dequantize_tensor, is_quantized, is_torch_compatible
 from .patch_state import requires_patch_reinstall
@@ -1155,6 +1158,43 @@ def _resolve_clip_path(clip_name):
     return path
 
 
+def _resolve_mmproj_selection(mmproj_name):
+    """Resolve an explicit mmproj dropdown entry to its absolute path.
+
+    The dropdown lists files relative to the registered model directories,
+    but ``resolve_mmproj_sidecar`` validates relative selections against each
+    encoder's directory. Resolve against the model directory here so the same
+    file is loaded regardless of where the encoder sits. Auto and Off pass
+    through unchanged; unresolvable names are returned as-is so the downstream
+    validation produces the error.
+    """
+    if not mmproj_name:
+        return mmproj_name
+    stripped = mmproj_name.strip()
+    if stripped.lower() in (MMPROJ_SELECTION_AUTO.lower(), MMPROJ_SELECTION_DISABLED.lower()):
+        return mmproj_name
+    if os.path.isabs(mmproj_name):
+        return mmproj_name
+    path = folder_paths.get_full_path("clip_gguf", mmproj_name)
+    if path is None:
+        path = folder_paths.get_full_path("clip", mmproj_name)
+    return path if path is not None else mmproj_name
+
+
+def _mmproj_output_name(extra):
+    """The mmproj file name a CLIP load used, or an empty string when none was."""
+    selection = (extra or {}).get("mmproj")
+    if selection is None:
+        # The encoder embedded its own vision tower or needs no projector.
+        return ""
+    return selection.name or ""
+
+
+def _mmproj_output_name_list(names):
+    """Join the per-encoder mmproj names for the STRING output."""
+    return ", ".join(name for name in names if name)
+
+
 class CLIPLoaderGGUF:
     @classmethod
     def INPUT_TYPES(s):
@@ -1163,11 +1203,14 @@ class CLIPLoaderGGUF:
             "required": {
                 "clip_name": (s.get_filename_list(),),
                 "type": base["required"]["type"],
-            }
+            },
+        "optional": {
+            "mmproj_name": (s.get_mmproj_filename_list(), {"default": MMPROJ_SELECTION_AUTO}),
+        },
         }
 
-    RETURN_TYPES = ("CLIP", "STRING")
-    RETURN_NAMES = ("CLIP", "model_name")
+    RETURN_TYPES = ("CLIP", "STRING", "STRING")
+    RETURN_NAMES = ("CLIP", "model_name", "mmproj_name")
     FUNCTION = "load_clip"
     CATEGORY = "bootleg"
     TITLE = "CLIPLoader (GGUF, Legacy node)"
@@ -1179,8 +1222,20 @@ class CLIPLoaderGGUF:
         files += folder_paths.get_filename_list("clip_gguf")
         return sorted(files)
 
-    def load_data(self, ckpt_paths):
+    @classmethod
+    def get_mmproj_filename_list(s):
+        """Vision projector candidates, plus the Auto and Off selectors."""
+        files = [
+            fname
+            for fname in folder_paths.get_filename_list("clip_gguf")
+            if is_mmproj_filename(fname)
+        ]
+        return [MMPROJ_SELECTION_AUTO, MMPROJ_SELECTION_DISABLED] + sorted(files)
+
+    def load_data(self, ckpt_paths, mmproj_name=None):
+        mmproj_name = _resolve_mmproj_selection(mmproj_name)
         clip_data = []
+        mmproj_names = []
         progress = GGUFLoadProgress(ckpt_paths)
         for p in ckpt_paths:
             if p.endswith(".gguf"):
@@ -1188,7 +1243,9 @@ class CLIPLoaderGGUF:
                     p,
                     progress_callback=progress.callback_for(p),
                     return_extra=True,
+                    mmproj_selection=mmproj_name,
                 )
+                mmproj_names.append(_mmproj_output_name(extra))
                 if (
                     extra.get("arch_str") == "qwen3vl"
                     and extra.get("qwen3vl_text_only")
@@ -1202,9 +1259,12 @@ class CLIPLoaderGGUF:
                 sd = comfy.utils.load_torch_file(p, safe_load=True)
                 if "scaled_fp8" in sd: # NOTE: Scaled FP8 would require different custom ops, but only one can be active
                     raise NotImplementedError(f"Mixing scaled FP8 with GGUF is not supported! Use regular CLIP loader or switch model(s)\n({p})")
+            if not p.endswith(".gguf"):
+                # Regular checkpoints carry no GGUF vision projector.
+                mmproj_names.append("")
             clip_data.append(sd)
             progress.complete_file(p)
-        return clip_data
+        return clip_data, mmproj_names
 
     def load_patcher(self, clip_paths, clip_type, clip_data):
         clip = comfy.sd.load_text_encoder_state_dicts(
@@ -1219,11 +1279,12 @@ class CLIPLoaderGGUF:
         clip.patcher = GGUFModelPatcher.clone(clip.patcher)
         return clip
 
-    def load_clip(self, clip_name, type="stable_diffusion"):
+    def load_clip(self, clip_name, type="stable_diffusion", mmproj_name=None):
         clip_path = _resolve_clip_path(clip_name)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        clip = self.load_patcher([clip_path], clip_type, self.load_data([clip_path]))
-        return (clip, clip_name)
+        clip_data, mmproj_names = self.load_data([clip_path], mmproj_name=mmproj_name)
+        clip = self.load_patcher([clip_path], clip_type, clip_data)
+        return (clip, clip_name, mmproj_names[0] if mmproj_names else "")
 
 
 @contextmanager
@@ -1325,11 +1386,14 @@ def _load_dynamic_gguf_clip(
     disable_dynamic=False,
     progress=None,
     enable_q8_native=False,
+    mmproj_name=None,
 ):
     if not disable_dynamic:
         _require_dynamic_vram()
+    mmproj_name = _resolve_mmproj_selection(mmproj_name)
     progress = progress or GGUFLoadProgress(clip_paths)
     clip_data = []
+    mmproj_names = []
     qwen3vl_text_only = False
     qwen3vl_native_device = None
     qwen3vl_native_reason = "native execution was not requested"
@@ -1340,8 +1404,10 @@ def _load_dynamic_gguf_clip(
                 dynamic=not disable_dynamic,
                 progress_callback=progress.callback_for(path),
                 return_extra=True,
+                mmproj_selection=mmproj_name,
             )
             clip_data.append(state_dict)
+            mmproj_names.append(_mmproj_output_name(extra))
             if extra.get("qwen3vl_text_only"):
                 if len(clip_paths) != 1:
                     raise ValueError(
@@ -1383,6 +1449,7 @@ def _load_dynamic_gguf_clip(
                     )
         else:
             clip_data.append(comfy.utils.load_torch_file(path, safe_load=True))
+            mmproj_names.append("")
         progress.complete_file(path)
 
     model_options = {
@@ -1420,38 +1487,42 @@ def _load_dynamic_gguf_clip(
     )
     clip.patcher.cached_patcher_init = (
         partial(_load_dynamic_gguf_clip_patcher, enable_q8_native=enable_q8_native),
-        (clip_paths, clip_type),
+        (clip_paths, clip_type, mmproj_name),
     )
-    return clip
+    return clip, mmproj_names
 
 
 def _load_dynamic_gguf_clip_patcher(
     clip_paths,
     clip_type,
+    mmproj_name=None,
     disable_dynamic=False,
     enable_q8_native=False,
 ):
-    return _load_dynamic_gguf_clip(
+    clip, _ = _load_dynamic_gguf_clip(
         clip_paths,
         clip_type,
         disable_dynamic=disable_dynamic,
         enable_q8_native=enable_q8_native,
-    ).patcher
+        mmproj_name=mmproj_name,
+    )
+    return clip.patcher
 
 
 class CLIPLoaderGGUFDynamicVRAM(CLIPLoaderGGUF):
     TITLE = "CLIPLoader (GGUF, Dynamic VRAM)"
 
-    def load_clip(self, clip_name, type="stable_diffusion"):
+    def load_clip(self, clip_name, type="stable_diffusion", mmproj_name=None):
         clip_path = _resolve_clip_path(clip_name)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        clip = _load_dynamic_gguf_clip(
+        clip, mmproj_names = _load_dynamic_gguf_clip(
             [clip_path],
             clip_type,
             progress=GGUFLoadProgress([clip_path]),
             enable_q8_native=True,
+            mmproj_name=mmproj_name,
         )
-        return (clip, clip_name)
+        return (clip, clip_name, mmproj_names[0] if mmproj_names else "")
 
 class DualCLIPLoaderGGUF(CLIPLoaderGGUF):
     @classmethod
@@ -1463,31 +1534,40 @@ class DualCLIPLoaderGGUF(CLIPLoaderGGUF):
                 "clip_name1": file_options,
                 "clip_name2": file_options,
                 "type": base["required"]["type"],
-            }
+            },
+        "optional": {
+            "mmproj_name": (s.get_mmproj_filename_list(), {"default": MMPROJ_SELECTION_AUTO}),
+        },
         }
+
+    RETURN_TYPES = ("CLIP", "STRING", "STRING")
+    RETURN_NAMES = ("CLIP", "model_name", "mmproj_name")
 
     TITLE = "DualCLIPLoader (GGUF, Legacy node)"
 
-    def load_clip(self, clip_name1, clip_name2, type):
+    def load_clip(self, clip_name1, clip_name2, type, mmproj_name=None):
         clip_path1 = _resolve_clip_path(clip_name1)
         clip_path2 = _resolve_clip_path(clip_name2)
         clip_paths = (clip_path1, clip_path2)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        clip = self.load_patcher(clip_paths, clip_type, self.load_data(clip_paths))
-        return (clip, _loader_model_name(clip_name1, clip_name2))
+        clip_data, mmproj_names = self.load_data(clip_paths, mmproj_name=mmproj_name)
+        clip = self.load_patcher(clip_paths, clip_type, clip_data)
+        return (clip, _loader_model_name(clip_name1, clip_name2), _mmproj_output_name_list(mmproj_names))
 
 
 class DualCLIPLoaderGGUFDynamicVRAM(DualCLIPLoaderGGUF):
     TITLE = "DualCLIPLoader (GGUF, Dynamic VRAM)"
 
-    def load_clip(self, clip_name1, clip_name2, type):
+    def load_clip(self, clip_name1, clip_name2, type, mmproj_name=None):
         clip_paths = (
             _resolve_clip_path(clip_name1),
             _resolve_clip_path(clip_name2),
         )
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        clip = _load_dynamic_gguf_clip(clip_paths, clip_type)
-        return (clip, _loader_model_name(clip_name1, clip_name2))
+        clip, mmproj_names = _load_dynamic_gguf_clip(
+            clip_paths, clip_type, mmproj_name=mmproj_name
+        )
+        return (clip, _loader_model_name(clip_name1, clip_name2), _mmproj_output_name_list(mmproj_names))
 
 class TripleCLIPLoaderGGUF(CLIPLoaderGGUF):
     @classmethod
@@ -1498,33 +1578,42 @@ class TripleCLIPLoaderGGUF(CLIPLoaderGGUF):
                 "clip_name1": file_options,
                 "clip_name2": file_options,
                 "clip_name3": file_options,
-            }
+            },
+        "optional": {
+            "mmproj_name": (s.get_mmproj_filename_list(), {"default": MMPROJ_SELECTION_AUTO}),
+        },
         }
+
+    RETURN_TYPES = ("CLIP", "STRING", "STRING")
+    RETURN_NAMES = ("CLIP", "model_name", "mmproj_name")
 
     TITLE = "TripleCLIPLoader (GGUF, Legacy node)"
 
-    def load_clip(self, clip_name1, clip_name2, clip_name3, type="sd3"):
+    def load_clip(self, clip_name1, clip_name2, clip_name3, type="sd3", mmproj_name=None):
         clip_path1 = _resolve_clip_path(clip_name1)
         clip_path2 = _resolve_clip_path(clip_name2)
         clip_path3 = _resolve_clip_path(clip_name3)
         clip_paths = (clip_path1, clip_path2, clip_path3)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        clip = self.load_patcher(clip_paths, clip_type, self.load_data(clip_paths))
-        return (clip, _loader_model_name(clip_name1, clip_name2, clip_name3))
+        clip_data, mmproj_names = self.load_data(clip_paths, mmproj_name=mmproj_name)
+        clip = self.load_patcher(clip_paths, clip_type, clip_data)
+        return (clip, _loader_model_name(clip_name1, clip_name2, clip_name3), _mmproj_output_name_list(mmproj_names))
 
 
 class TripleCLIPLoaderGGUFDynamicVRAM(TripleCLIPLoaderGGUF):
     TITLE = "TripleCLIPLoader (GGUF, Dynamic VRAM)"
 
-    def load_clip(self, clip_name1, clip_name2, clip_name3, type="sd3"):
+    def load_clip(self, clip_name1, clip_name2, clip_name3, type="sd3", mmproj_name=None):
         clip_paths = (
             _resolve_clip_path(clip_name1),
             _resolve_clip_path(clip_name2),
             _resolve_clip_path(clip_name3),
         )
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        clip = _load_dynamic_gguf_clip(clip_paths, clip_type)
-        return (clip, _loader_model_name(clip_name1, clip_name2, clip_name3))
+        clip, mmproj_names = _load_dynamic_gguf_clip(
+            clip_paths, clip_type, mmproj_name=mmproj_name
+        )
+        return (clip, _loader_model_name(clip_name1, clip_name2, clip_name3), _mmproj_output_name_list(mmproj_names))
 
 class QuadrupleCLIPLoaderGGUF(CLIPLoaderGGUF):
     @classmethod
@@ -1536,29 +1625,37 @@ class QuadrupleCLIPLoaderGGUF(CLIPLoaderGGUF):
             "clip_name2": file_options,
             "clip_name3": file_options,
             "clip_name4": file_options,
-        }
+        },
+        "optional": {
+            "mmproj_name": (s.get_mmproj_filename_list(), {"default": MMPROJ_SELECTION_AUTO}),
+        },
     }
+
+    RETURN_TYPES = ("CLIP", "STRING", "STRING")
+    RETURN_NAMES = ("CLIP", "model_name", "mmproj_name")
 
     TITLE = "QuadrupleCLIPLoader (GGUF, Legacy node)"
 
-    def load_clip(self, clip_name1, clip_name2, clip_name3, clip_name4, type="stable_diffusion"):
+    def load_clip(self, clip_name1, clip_name2, clip_name3, clip_name4, type="stable_diffusion", mmproj_name=None):
         clip_path1 = _resolve_clip_path(clip_name1)
         clip_path2 = _resolve_clip_path(clip_name2)
         clip_path3 = _resolve_clip_path(clip_name3)
         clip_path4 = _resolve_clip_path(clip_name4)
         clip_paths = (clip_path1, clip_path2, clip_path3, clip_path4)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        clip = self.load_patcher(clip_paths, clip_type, self.load_data(clip_paths))
+        clip_data, mmproj_names = self.load_data(clip_paths, mmproj_name=mmproj_name)
+        clip = self.load_patcher(clip_paths, clip_type, clip_data)
         return (
             clip,
             _loader_model_name(clip_name1, clip_name2, clip_name3, clip_name4),
+            _mmproj_output_name_list(mmproj_names),
         )
 
 
 class QuadrupleCLIPLoaderGGUFDynamicVRAM(QuadrupleCLIPLoaderGGUF):
     TITLE = "QuadrupleCLIPLoader (GGUF, Dynamic VRAM)"
 
-    def load_clip(self, clip_name1, clip_name2, clip_name3, clip_name4, type="stable_diffusion"):
+    def load_clip(self, clip_name1, clip_name2, clip_name3, clip_name4, type="stable_diffusion", mmproj_name=None):
         clip_paths = (
             _resolve_clip_path(clip_name1),
             _resolve_clip_path(clip_name2),
@@ -1566,10 +1663,13 @@ class QuadrupleCLIPLoaderGGUFDynamicVRAM(QuadrupleCLIPLoaderGGUF):
             _resolve_clip_path(clip_name4),
         )
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        clip = _load_dynamic_gguf_clip(clip_paths, clip_type)
+        clip, mmproj_names = _load_dynamic_gguf_clip(
+            clip_paths, clip_type, mmproj_name=mmproj_name
+        )
         return (
             clip,
             _loader_model_name(clip_name1, clip_name2, clip_name3, clip_name4),
+            _mmproj_output_name_list(mmproj_names),
         )
 
 NODE_CLASS_MAPPINGS = {

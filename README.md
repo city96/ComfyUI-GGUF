@@ -56,6 +56,13 @@ Support for quantizing T5 has also been added, these can be used using the vario
 - [Qwen3.5 GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) text encoders (0.8B, 2B, 4B, 9B, and 27B) with a ComfyUI build containing Qwen3.5 TE support. Place the matching `mmproj-*.gguf` beside the text encoder for image conditioning; text-only workflows do not need it. 🍴  
 - [Gemma 4 GGUF](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF) text encoders (E2B, E4B, 12B, and 31B) with ComfyUI v0.30.0 or later. 🍴
 
+Multimodal text encoders such as Qwen3-VL and Qwen3.5 load their vision tower
+from a separate `mmproj-*.gguf` file placed beside the encoder. The GGUF CLIP
+loaders have an optional **mmproj_name** setting: **Auto** (the default) matches
+a sidecar by file name and logs which one it used, a listed file loads that
+exact projector, and **Off** skips the vision projector. The loaders also return
+the projector they loaded as a `mmproj_name` string output.
+
 
 ## Converting Models
 
