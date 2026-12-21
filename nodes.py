@@ -13,7 +13,7 @@ import comfy.model_patcher
 import comfy.model_management
 import folder_paths
 
-from .ops import GGMLOps, move_patch_to_device
+from .ops import GGMLOps, GGMLTensor, move_patch_to_device
 from .loader import gguf_sd_loader, gguf_clip_loader
 from .dequant import is_quantized, is_torch_compatible
 
@@ -31,6 +31,29 @@ def update_folder_names_and_paths(key, targets=[]):
 # Add a custom keys for files ending in .gguf
 update_folder_names_and_paths("unet_gguf", ["diffusion_models", "unet"])
 update_folder_names_and_paths("clip_gguf", ["text_encoders", "clip"])
+
+def _detach_mmap_module(m):
+    """Clone CPU parameters in-place to detach from numpy memmap without bouncing through GPU."""
+    for name, p in list(m.named_parameters(recurse=False)):
+        if p is None or p.device.type != "cpu":
+            continue
+        raw = torch.Tensor(p.data).clone()
+        tensor_type = getattr(p, "tensor_type", getattr(p.data, "tensor_type", None))
+        if isinstance(p, GGMLTensor) or isinstance(p.data, GGMLTensor) or tensor_type is not None:
+            tensor_shape = getattr(p, "tensor_shape", getattr(p.data, "tensor_shape", raw.shape))
+            patches = getattr(p, "patches", getattr(p.data, "patches", []))
+            new_t = GGMLTensor(
+                raw,
+                tensor_type=tensor_type,
+                tensor_shape=tensor_shape,
+                patches=patches.copy() if patches else [],
+            )
+            if getattr(p, "is_largest_weight", False) or getattr(p.data, "is_largest_weight", False):
+                new_t.is_largest_weight = True
+        else:
+            new_t = raw
+        setattr(m, name, torch.nn.Parameter(new_t, requires_grad=False))
+
 
 class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
     patch_on_device = False
@@ -81,13 +104,39 @@ class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
     def pin_weight_to_device(self, key):
         op_key = key.rsplit('.', 1)[0]
         if not self.mmap_released and op_key in self.named_modules_to_munmap:
-            # TODO: possible to OOM, find better way to detach
-            self.named_modules_to_munmap[op_key].to(self.load_device).to(self.offload_device)
+            _detach_mmap_module(self.named_modules_to_munmap[op_key])
             del self.named_modules_to_munmap[op_key]
-        super().pin_weight_to_device(key)
+        weight, _, _ = comfy.model_patcher.get_key_weight(self.model, key)
+        if weight is not None and (isinstance(weight, GGMLTensor) or isinstance(weight.data, GGMLTensor)):
+            if comfy.model_management.pin_memory(torch.Tensor(weight.data)):
+                self.pinned.add(key)
+        else:
+            super().pin_weight_to_device(key)
+
+    def unpin_weight(self, key):
+        if key in self.pinned:
+            weight, _, _ = comfy.model_patcher.get_key_weight(self.model, key)
+            if weight is not None and (isinstance(weight, GGMLTensor) or isinstance(weight.data, GGMLTensor)):
+                comfy.model_management.unpin_memory(torch.Tensor(weight.data))
+                self.pinned.remove(key)
+                return
+        super().unpin_weight(key)
 
     mmap_released = False
     named_modules_to_munmap = {}
+
+    def _keep_module_on_cpu(self, n, m):
+        weight_key = f"{n}.weight"
+        if weight_key in self.patches or weight_key in self.weight_wrapper_patches:
+            return False
+        if n.endswith("lm_head") and isinstance(m, torch.nn.Linear):
+            return True
+        keep_fn = getattr(m, "keep_on_cpu", None)
+        return keep_fn is not None and keep_fn()
+
+    def _load_list(self, *args, **kwargs):
+        loading = super()._load_list(*args, **kwargs)
+        return [x for x in loading if not self._keep_module_on_cpu(x[-3], x[-2])]
 
     def load(self, *args, force_patch_weights=False, **kwargs):
         if not self.mmap_released:
@@ -101,6 +150,8 @@ class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
             linked = []
             if kwargs.get("lowvram_model_memory", 0) > 0:
                 for n, m in self.named_modules_to_munmap.items():
+                    if self._keep_module_on_cpu(n, m):
+                        continue
                     if hasattr(m, "weight"):
                         device = getattr(m.weight, "device", None)
                         if device == self.offload_device:
@@ -112,10 +163,9 @@ class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
                             linked.append((n, m))
                             continue
             if linked and self.load_device != self.offload_device:
-                logging.info(f"Attempting to release mmap ({len(linked)})")
+                logging.info(f"Releasing mmap on CPU ({len(linked)})")
                 for n, m in linked:
-                    # TODO: possible to OOM, find better way to detach
-                    m.to(self.load_device).to(self.offload_device)
+                    _detach_mmap_module(m)
             self.mmap_released = True
             self.named_modules_to_munmap = {}
 
@@ -197,6 +247,13 @@ class UnetLoaderGGUFAdvanced(UnetLoaderGGUF):
         }
     TITLE = "Unet Loader (GGUF/Advanced)"
 
+def _unsupported_gguf_generate(*args, **kwargs):
+    raise NotImplementedError(
+        "ComfyUI-GGUF does not support Text Generate nodes yet. "
+        "Please use a native safetensors text encoder for text generation."
+    )
+
+
 class CLIPLoaderGGUF:
     @classmethod
     def INPUT_TYPES(s):
@@ -205,7 +262,10 @@ class CLIPLoaderGGUF:
             "required": {
                 "clip_name": (s.get_filename_list(),),
                 "type": base["required"]["type"],
-            }
+            },
+            "optional": {
+                "mmproj": (s.get_mmproj_filename_list(), {"default": "auto"}),
+            },
         }
 
     RETURN_TYPES = ("CLIP",)
@@ -220,11 +280,18 @@ class CLIPLoaderGGUF:
         files += folder_paths.get_filename_list("clip_gguf")
         return sorted(files)
 
-    def load_data(self, ckpt_paths):
+    @classmethod
+    def get_mmproj_filename_list(s):
+        gguf_files = sorted(folder_paths.get_filename_list("clip_gguf"))
+        mmproj_first = [f for f in gguf_files if "mmproj" in f.lower()]
+        others = [f for f in gguf_files if "mmproj" not in f.lower()]
+        return ["auto", "none"] + mmproj_first + others
+
+    def load_data(self, ckpt_paths, mmproj_path=None):
         clip_data = []
         for p in ckpt_paths:
             if p.endswith(".gguf"):
-                sd = gguf_clip_loader(p)
+                sd = gguf_clip_loader(p, mmproj_path=mmproj_path)
             else:
                 sd = comfy.utils.load_torch_file(p, safe_load=True)
                 if "scaled_fp8" in sd: # NOTE: Scaled FP8 would require different custom ops, but only one can be active
@@ -243,12 +310,14 @@ class CLIPLoaderGGUF:
             embedding_directory = folder_paths.get_folder_paths("embeddings"),
         )
         clip.patcher = GGUFModelPatcher.clone(clip.patcher)
+        clip.cond_stage_model.generate = _unsupported_gguf_generate
         return clip
 
-    def load_clip(self, clip_name, type="stable_diffusion"):
+    def load_clip(self, clip_name, type="stable_diffusion", mmproj="auto"):
         clip_path = folder_paths.get_full_path("clip", clip_name)
+        mmproj_path = mmproj if mmproj in ("auto", "none", None) else folder_paths.get_full_path("clip", mmproj)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        return (self.load_patcher([clip_path], clip_type, self.load_data([clip_path])),)
+        return (self.load_patcher([clip_path], clip_type, self.load_data([clip_path], mmproj_path=mmproj_path)),)
 
 class DualCLIPLoaderGGUF(CLIPLoaderGGUF):
     @classmethod
