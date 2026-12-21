@@ -89,6 +89,17 @@ class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
     mmap_released = False
     named_modules_to_munmap = {}
 
+    def _keep_module_on_cpu(self, n, m):
+        keep_fn = getattr(m, "keep_on_cpu", None)
+        if keep_fn is None or not keep_fn():
+            return False
+        weight_key = f"{n}.weight"
+        return weight_key not in self.patches and weight_key not in self.weight_wrapper_patches
+
+    def _load_list(self, *args, **kwargs):
+        loading = super()._load_list(*args, **kwargs)
+        return [x for x in loading if not self._keep_module_on_cpu(x[-3], x[-2])]
+
     def load(self, *args, force_patch_weights=False, **kwargs):
         if not self.mmap_released:
             self.named_modules_to_munmap = dict(self.model.named_modules())
@@ -101,6 +112,8 @@ class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
             linked = []
             if kwargs.get("lowvram_model_memory", 0) > 0:
                 for n, m in self.named_modules_to_munmap.items():
+                    if self._keep_module_on_cpu(n, m):
+                        continue
                     if hasattr(m, "weight"):
                         device = getattr(m.weight, "device", None)
                         if device == self.offload_device:

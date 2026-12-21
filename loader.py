@@ -1,13 +1,94 @@
 # (c) City96 || Apache-2.0 (apache.org/licenses/LICENSE-2.0)
 import warnings
 import logging
+import struct
 import torch
 import gguf
+import numpy as np
 import re
 import os
 
 from .ops import GGMLTensor
 from .dequant import is_quantized, dequantize_tensor
+
+
+class FastGGUFReader(gguf.GGUFReader):
+    """GGUFReader that skips parsing large metadata arrays (e.g. 150k+ tokenizer entries)
+    unless explicitly requested via get_lazy_list()."""
+    LAZY_ARRAY_THRESHOLD = 64
+
+    def __init__(self, path, mode='r'):
+        self._lazy_arrays = {}
+        self._pending_lazy = None
+        self._mv = None
+        super().__init__(path, mode=mode)
+
+    def _push_field(self, field, skip_sum=False):
+        if self._pending_lazy is not None:
+            self._lazy_arrays[field.name] = self._pending_lazy
+            self._pending_lazy = None
+        return super()._push_field(field, skip_sum=skip_sum)
+
+    def _get_field_parts(self, orig_offs, raw_type):
+        if raw_type != gguf.GGUFValueType.ARRAY:
+            return super()._get_field_parts(orig_offs, raw_type)
+
+        offs = orig_offs
+        raw_itype = self._get(offs, np.uint32)
+        offs += int(raw_itype.nbytes)
+        alen = self._get(offs, np.uint64)
+        offs += int(alen.nbytes)
+
+        count = int(alen[0])
+        itype = gguf.GGUFValueType(int(raw_itype[0]))
+        if count <= self.LAZY_ARRAY_THRESHOLD or itype == gguf.GGUFValueType.ARRAY:
+            return super()._get_field_parts(orig_offs, raw_type)
+
+        data_start = offs
+        if itype == gguf.GGUFValueType.STRING:
+            if self._mv is None:
+                self._mv = memoryview(self.data)
+            mv = self._mv
+            fmt = ("<" if self.endianess == gguf.GGUFEndian.LITTLE else ">") + "Q"
+            unpack_q = struct.Struct(fmt).unpack_from
+            pos = data_start
+            for _ in range(count):
+                pos += 8 + unpack_q(mv, pos)[0]
+            self._pending_lazy = (data_start, count, itype)
+            return pos - orig_offs, [raw_itype, alen], [], [gguf.GGUFValueType.ARRAY, itype]
+
+        nptype = self.gguf_scalar_to_np.get(itype)
+        if nptype is not None:
+            pos = data_start + count * np.dtype(nptype).itemsize
+            self._pending_lazy = (data_start, count, itype)
+            return pos - orig_offs, [raw_itype, alen], [], [gguf.GGUFValueType.ARRAY, itype]
+
+        return super()._get_field_parts(orig_offs, raw_type)
+
+    def get_lazy_list(self, field_name, field_type):
+        info = self._lazy_arrays.get(field_name)
+        if info is None:
+            return None
+        data_start, count, itype = info
+        if itype == gguf.GGUFValueType.STRING:
+            if self._mv is None:
+                self._mv = memoryview(self.data)
+            mv = self._mv
+            fmt = ("<" if self.endianess == gguf.GGUFEndian.LITTLE else ">") + "Q"
+            unpack_q = struct.Struct(fmt).unpack_from
+            out = []
+            pos = data_start
+            for _ in range(count):
+                slen = unpack_q(mv, pos)[0]
+                pos += 8
+                out.append(bytes(mv[pos:pos + slen]).decode("utf-8"))
+                pos += slen
+            return tuple(out)
+        nptype = self.gguf_scalar_to_np.get(itype)
+        if nptype is not None:
+            arr = self._get(data_start, nptype, count)
+            return tuple(field_type(v) for v in arr.tolist())
+        return None
 
 IMG_ARCH_LIST = {"flux", "sd1", "sdxl", "sd3", "aura", "hidream", "cosmos", "ltxv", "hyvid", "wan", "lumina2", "qwen_image"}
 TXT_ARCH_LIST = {"t5", "t5encoder", "llama", "qwen2vl", "qwen3", "qwen3vl", "gemma3"}
@@ -38,6 +119,10 @@ def get_field(reader, field_name, field_type):
         raise TypeError(f"Unknown field type {field_type}")
 
 def get_list_field(reader, field_name, field_type):
+    if hasattr(reader, "get_lazy_list"):
+        lazy = reader.get_lazy_list(field_name, field_type)
+        if lazy is not None:
+            return lazy
     field = reader.get_field(field_name)
     if field is None:
         return None
@@ -71,7 +156,7 @@ def gguf_sd_loader(path, handle_prefix="model.diffusion_model.", is_text_model=F
     """
     Read state dict as fake tensors
     """
-    reader = gguf.GGUFReader(path)
+    reader = FastGGUFReader(path)
 
     # filter and strip prefix
     has_prefix = False
@@ -149,8 +234,8 @@ def gguf_sd_loader(path, handle_prefix="model.diffusion_model.", is_text_model=F
     # print loaded tensor type counts
     logging.info("gguf qtypes: " + ", ".join(f"{k} ({v})" for k, v in qtype_dict.items()))
 
-    # mark largest tensor for vram estimation
-    qsd = {k:v for k,v in state_dict.items() if is_quantized(v)}
+    # mark largest tensor for vram estimation (skip token_embd since Embedding dequantizes indexed rows only)
+    qsd = {k:v for k,v in state_dict.items() if is_quantized(v) and not (is_text_model and k == "token_embd.weight")}
     if len(qsd) > 0:
         max_key = max(qsd.keys(), key=lambda k: qsd[k].numel())
         state_dict[max_key].is_largest_weight = True
@@ -343,7 +428,7 @@ def gguf_tokenizer_loader(path, temb_shape):
         raise ImportError("Please make sure sentencepiece and protobuf are installed.\npip install sentencepiece protobuf")
     spm = model.ModelProto()
 
-    reader = gguf.GGUFReader(path)
+    reader = FastGGUFReader(path)
 
     if get_field(reader, "tokenizer.ggml.model", str) == "t5":
         if temb_shape == (256384, 4096): # probably UMT5
@@ -389,7 +474,7 @@ def gguf_tekken_tokenizer_loader(path, temb_shape):
     import base64
     from transformers.convert_slow_tokenizer import bytes_to_unicode
 
-    reader = gguf.GGUFReader(path)
+    reader = FastGGUFReader(path)
 
     model_str = get_field(reader, "tokenizer.ggml.model", str)
     if model_str == "gpt2":
@@ -433,7 +518,7 @@ def gguf_gemma3_tokenizer_loader(path):
     except ImportError:
         raise ImportError("Please install sentencepiece and protobuf.\npip install sentencepiece protobuf")
     spm = model.ModelProto()
-    reader = gguf.GGUFReader(path)
+    reader = FastGGUFReader(path)
 
     spm.normalizer_spec.name = "identity"
     spm.normalizer_spec.add_dummy_prefix = False
@@ -475,9 +560,6 @@ def gguf_clip_loader(path):
         if temb_key in sd and sd[temb_key].shape == (256384, 4096):
             # non-standard Comfy-Org tokenizer
             sd["spiece_model"] = gguf_tokenizer_loader(path, sd[temb_key].shape)
-            # TODO: dequantizing token embed here is janky but otherwise we OOM due to tensor being massive.
-            logging.warning(f"Dequantizing {temb_key} to prevent runtime OOM.")
-            sd[temb_key] = dequantize_tensor(sd[temb_key], dtype=torch.float16)
         sd = sd_map_replace(sd, T5_SD_MAP)
     elif arch in {"llama", "qwen2vl", "qwen3", "qwen3vl", "gemma3"}:
         # TODO: pass model_options["vocab_size"] to loader somehow
@@ -488,9 +570,6 @@ def gguf_clip_loader(path):
                 sd["tekken_model"] = gguf_tekken_tokenizer_loader(path, sd[temb_key].shape)
             elif arch == "gemma3":
                 sd["spiece_model"] = gguf_gemma3_tokenizer_loader(path)
-            # See note above for T5.
-            logging.warning(f"Dequantizing {temb_key} to prevent runtime OOM.")
-            sd[temb_key] = dequantize_tensor(sd[temb_key], dtype=torch.float16)
         if arch == "gemma3":
             sd = sd_map_replace(sd, GEMMA3_SD_MAP)
             sd = gemma3_norm_corrections(sd)

@@ -151,7 +151,7 @@ class GGMLLayer(torch.nn.Module):
             destination[prefix + "bias"] = bias
 
         # Take into account space required for dequantizing the largest tensor
-        if self.largest_layer:
+        if self.largest_layer and not (isinstance(self, torch.nn.Embedding) and not getattr(self.weight, "patches", None)):
             shape = getattr(self.weight, "tensor_shape", self.weight.shape)
             dtype = self.dequant_dtype if self.dequant_dtype and self.dequant_dtype != "target" else torch.float16
             temp = torch.empty(*shape, device=torch.device("meta"), dtype=dtype)
@@ -203,10 +203,12 @@ class GGMLLayer(torch.nn.Module):
         bias = None
         non_blocking = comfy.model_management.device_supports_non_blocking(device)
         if s.bias is not None:
-            bias = s.get_weight(s.bias.to(device), dtype)
+            bias_tensor = s.bias if s.bias.device == device else s.bias.to(device, non_blocking=non_blocking)
+            bias = s.get_weight(bias_tensor, dtype)
             bias = comfy.ops.cast_to(bias, bias_dtype, device, non_blocking=non_blocking, copy=False)
 
-        weight = s.get_weight(s.weight.to(device), dtype)
+        weight_tensor = s.weight if s.weight.device == device else s.weight.to(device, non_blocking=non_blocking)
+        weight = s.get_weight(weight_tensor, dtype)
         weight = comfy.ops.cast_to(weight, dtype, device, non_blocking=non_blocking, copy=False)
         return weight, bias
 
@@ -249,10 +251,53 @@ class GGMLOps(comfy.ops.manual_cast):
             return self._conv_forward(input, weight, bias)
 
     class Embedding(GGMLLayer, comfy.ops.manual_cast.Embedding):
+        def keep_on_cpu(self):
+            if self.weight is None or not self.is_ggml_quantized():
+                return False
+            if getattr(self.weight, "patches", None) or self.max_norm is not None:
+                return False
+            oshape = getattr(self.weight, "tensor_shape", self.weight.shape)
+            return (
+                len(oshape) == 2
+                and oshape[0] >= (64 * 1024)
+                and self.weight.data.ndim == 2
+                and self.weight.data.shape[0] == oshape[0]
+            )
+
+        def _apply(self, fn, recurse=True):
+            if self.keep_on_cpu():
+                return self
+            return super()._apply(fn, recurse=recurse)
+
         def forward_ggml_cast_weights(self, input, out_dtype=None):
             output_dtype = out_dtype
             if self.weight.dtype == torch.float16 or self.weight.dtype == torch.bfloat16:
                 out_dtype = None
+            patches = getattr(self.weight, "patches", None)
+            oshape = getattr(self.weight, "tensor_shape", self.weight.shape)
+            if (
+                not patches
+                and self.max_norm is None
+                and len(oshape) == 2
+                and self.weight.data.ndim == 2
+                and self.weight.data.shape[0] == oshape[0]
+            ):
+                if self.weight.device == input.device:
+                    rows = self.weight.data[input]
+                else:
+                    non_blocking = comfy.model_management.device_supports_non_blocking(input.device)
+                    rows = self.weight.data[input.to(self.weight.device)].to(input.device, non_blocking=non_blocking)
+                target_dtype = output_dtype if output_dtype is not None else (out_dtype if out_dtype is not None else torch.float32)
+                row_tensor = GGMLTensor(
+                    rows,
+                    tensor_type=self.weight.tensor_type,
+                    tensor_shape=torch.Size((*input.shape, oshape[1])),
+                )
+                out = dequantize_tensor(row_tensor, target_dtype, self.dequant_dtype)
+                if isinstance(out, GGMLTensor):
+                    out = torch.Tensor(out)
+                return out.to(dtype=output_dtype) if output_dtype is not None and out.dtype != output_dtype else out
+
             weight, _bias = self.cast_bias_weight(self, device=input.device, dtype=out_dtype)
             return torch.nn.functional.embedding(
                 input, weight, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse
