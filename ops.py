@@ -7,7 +7,7 @@ import logging
 import comfy.ops
 import comfy.lora
 import comfy.model_management
-from .dequant import dequantize_tensor, dequantize, dequantize_functions, is_quantized, is_torch_compatible
+from .dequant import dequantize_tensor, dequantize, dequantize_functions, is_quantized, is_torch_compatible, TRITON_AVAILABLE
 
 try:
     import comfy.memory_management
@@ -25,6 +25,7 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
             orig_dtype: torch.dtype
             orig_shape: tuple
             tensor_type: object
+            use_triton: bool = True
 
             def _tensor_fields(self):
                 return []
@@ -39,6 +40,7 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
                 object.__setattr__(self, "orig_dtype", src.orig_dtype)
                 object.__setattr__(self, "orig_shape", src.orig_shape)
                 object.__setattr__(self, "tensor_type", src.tensor_type)
+                object.__setattr__(self, "use_triton", src.use_triton)
 
         @classmethod
         def quantize(cls, tensor, **kwargs):
@@ -49,7 +51,7 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
             qtype = params.tensor_type
             dtype = params.orig_dtype
             if qtype in dequantize_functions:
-                out = dequantize(qdata, qtype, params.orig_shape, dtype=None)
+                out = dequantize(qdata, qtype, params.orig_shape, dtype=None, use_triton=params.use_triton)
                 return out if (dtype is None or out.dtype == dtype) else out.to(dtype)
             new = gguf.quants.dequantize(qdata.cpu().numpy(), qtype)
             return torch.from_numpy(new).to(qdata.device, dtype=dtype)
@@ -84,7 +86,17 @@ def can_use_dynamic_vram():
     )
 
 
-def convert_sd_for_dynamic_vram(sd, default_dtype=torch.float16):
+def resolve_use_triton(dequant_backend="auto"):
+    if dequant_backend == "pytorch":
+        return False
+    if dequant_backend == "triton":
+        if not TRITON_AVAILABLE:
+            raise RuntimeError("dequant_backend='triton' requested, but Triton is not installed.")
+        return True
+    return TRITON_AVAILABLE
+
+
+def convert_sd_for_dynamic_vram(sd, default_dtype=torch.float16, use_triton=True):
     """Wrap GGMLTensor weights in QuantizedTensor(GGMLLayout) so ComfyUI's
     ModelPatcherDynamic / comfy_aimdo can page, pin, and async-prefetch them natively."""
     out = {}
@@ -101,6 +113,7 @@ def convert_sd_for_dynamic_vram(sd, default_dtype=torch.float16):
                     orig_dtype=default_dtype,
                     orig_shape=tuple(v.tensor_shape),
                     tensor_type=qtype,
+                    use_triton=use_triton,
                 )
                 out[k] = QuantizedTensor(raw, "GGMLLayout", params)
         else:
@@ -196,6 +209,7 @@ class GGMLLayer(torch.nn.Module):
     comfy_cast_weights = True
     dequant_dtype = None
     patch_dtype = None
+    use_triton = True
     largest_layer = False
     torch_compatible_tensor_types = {None, gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16}
 
@@ -273,7 +287,7 @@ class GGMLLayer(torch.nn.Module):
             patch_list += move_patch_to_device(patches, device)
 
         # dequantize tensor while patches load
-        weight = dequantize_tensor(tensor, dtype, self.dequant_dtype)
+        weight = dequantize_tensor(tensor, dtype, self.dequant_dtype, use_triton=self.use_triton)
 
         # prevent propagating custom tensor class
         if isinstance(weight, GGMLTensor):
@@ -401,6 +415,7 @@ class GGMLOps(comfy.ops.manual_cast):
                         orig_dtype=target_dtype,
                         orig_shape=(*input.shape, oshape[1]),
                         tensor_type=params.tensor_type,
+                        use_triton=params.use_triton,
                     )
                     return GGMLLayout.dequantize(rows, row_params)
             return super().forward_comfy_cast_weights(input, out_dtype=out_dtype)
@@ -429,7 +444,7 @@ class GGMLOps(comfy.ops.manual_cast):
                     tensor_type=self.weight.tensor_type,
                     tensor_shape=torch.Size((*input.shape, oshape[1])),
                 )
-                out = dequantize_tensor(row_tensor, target_dtype, self.dequant_dtype)
+                out = dequantize_tensor(row_tensor, target_dtype, self.dequant_dtype, use_triton=self.use_triton)
                 if isinstance(out, GGMLTensor):
                     out = torch.Tensor(out)
                 return out.to(dtype=output_dtype) if output_dtype is not None and out.dtype != output_dtype else out
@@ -450,6 +465,28 @@ class GGMLOps(comfy.ops.manual_cast):
         def forward_ggml_cast_weights(self, input):
             weight, bias = self.cast_bias_weight(input)
             return torch.nn.functional.group_norm(input, self.num_groups, weight, bias, self.eps)
+
+
+class GGMLOpsPyTorch(GGMLOps):
+    """GGMLOps variant with Triton dequantization disabled per model."""
+    class Linear(GGMLOps.Linear):
+        use_triton = False
+
+    class Conv2d(GGMLOps.Conv2d):
+        use_triton = False
+
+    class Embedding(GGMLOps.Embedding):
+        use_triton = False
+
+    class LayerNorm(GGMLOps.LayerNorm):
+        use_triton = False
+
+    class GroupNorm(GGMLOps.GroupNorm):
+        use_triton = False
+
+
+def get_ggml_ops(use_triton=True):
+    return GGMLOps if use_triton else GGMLOpsPyTorch
 
 def move_patch_to_device(item, device):
     if isinstance(item, torch.Tensor):

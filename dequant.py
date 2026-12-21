@@ -3,6 +3,12 @@ import gguf
 import torch
 from tqdm import tqdm
 
+from .triton_dequant import (
+    TRITON_AVAILABLE,
+    dequantize_q4_k_triton,
+    dequantize_q6_k_triton,
+)
+
 
 TORCH_COMPATIBLE_QTYPES = (None, gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16)
 
@@ -40,7 +46,7 @@ def is_torch_compatible(tensor):
 def is_quantized(tensor):
     return not is_torch_compatible(tensor)
 
-def dequantize_tensor(tensor, dtype=None, dequant_dtype=None):
+def dequantize_tensor(tensor, dtype=None, dequant_dtype=None, use_triton=True):
     qtype = getattr(tensor, "tensor_type", None)
     oshape = getattr(tensor, "tensor_shape", tensor.shape)
 
@@ -48,7 +54,7 @@ def dequantize_tensor(tensor, dtype=None, dequant_dtype=None):
         return tensor.to(dtype)
     elif qtype in dequantize_functions:
         dequant_dtype = dtype if dequant_dtype == "target" else dequant_dtype
-        out = dequantize(tensor.data, qtype, oshape, dtype=dequant_dtype)
+        out = dequantize(tensor.data, qtype, oshape, dtype=dequant_dtype, use_triton=use_triton)
         return out if (dtype is None or out.dtype == dtype) else out.to(dtype)
     else:
         # this is incredibly slow
@@ -56,12 +62,11 @@ def dequantize_tensor(tensor, dtype=None, dequant_dtype=None):
         new = gguf.quants.dequantize(tensor.cpu().numpy(), qtype)
         return torch.from_numpy(new).to(tensor.device, dtype=dtype)
 
-def dequantize(data, qtype, oshape, dtype=None):
+def dequantize(data, qtype, oshape, dtype=None, use_triton=True):
     """
     Dequantize tensor back to usable shape/dtype
     """
     block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
-    dequantize_blocks = dequantize_functions[qtype]
 
     rows = data.reshape(
         (-1, data.shape[-1])
@@ -69,6 +74,9 @@ def dequantize(data, qtype, oshape, dtype=None):
 
     n_blocks = rows.numel() // type_size
     blocks = rows.reshape((n_blocks, type_size))
+    if use_triton and TRITON_AVAILABLE and blocks.is_cuda and qtype in _TRITON_DEQUANT_FUNCTIONS:
+        return _TRITON_DEQUANT_FUNCTIONS[qtype](blocks, dtype).reshape(oshape)
+    dequantize_blocks = dequantize_functions[qtype]
     blocks = dequantize_blocks(blocks, block_size, type_size, dtype)
     return blocks.reshape(oshape)
 
@@ -327,3 +335,8 @@ dequantize_functions = {
     gguf.GGMLQuantizationType.IQ4_NL: dequantize_blocks_IQ4_NL,
     gguf.GGMLQuantizationType.IQ4_XS: dequantize_blocks_IQ4_XS,
 }
+
+_TRITON_DEQUANT_FUNCTIONS = {
+    gguf.GGMLQuantizationType.Q4_K: dequantize_q4_k_triton,
+    gguf.GGMLQuantizationType.Q6_K: dequantize_q6_k_triton,
+} if TRITON_AVAILABLE else {}

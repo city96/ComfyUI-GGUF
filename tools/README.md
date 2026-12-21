@@ -146,7 +146,7 @@ Compares GGUF (`Legacy` + `Dynamic VRAM`) and/or native `.safetensors` text enco
 python tools/benchmark_te.py --model Qwen3-4B-UD-Q4_K_XL.gguf qwen_3_4b_int8.safetensors --clip-type lumina2
 ```
 
-With an explicit `mmproj` (or pass `--only-dynamic` to skip legacy GGUF runs):
+With an explicit `mmproj` (pass `--only-dynamic` to skip legacy, `--compare-triton` to compare Triton vs PyTorch dequant, or `--no-triton` to disable Triton):
 ```cmd
-python tools/benchmark_te.py --model Qwen3-VL-32B-instruct-pruned-Q4_K_M.gguf --clip-type minimax --mmproj mmproj\mmproj-qwen3vl-32b-instruct-BF16.gguf
+python tools/benchmark_te.py --model Qwen3-VL-32B-instruct-pruned-Q4_K_M.gguf --clip-type minimax --mmproj mmproj\mmproj-qwen3vl-32b-instruct-BF16.gguf --only-dynamic --compare-triton
 ```

@@ -13,7 +13,7 @@ import comfy.model_patcher
 import comfy.model_management
 import folder_paths
 
-from .ops import GGMLOps, GGMLTensor, move_patch_to_device, can_use_dynamic_vram, convert_sd_for_dynamic_vram
+from .ops import GGMLOps, GGMLTensor, move_patch_to_device, can_use_dynamic_vram, convert_sd_for_dynamic_vram, resolve_use_triton, get_ggml_ops
 from .loader import gguf_sd_loader, gguf_clip_loader
 from .dequant import is_quantized, is_torch_compatible
 
@@ -265,6 +265,7 @@ class CLIPLoaderGGUF:
             },
             "optional": {
                 "mmproj": (s.get_mmproj_filename_list(), {"default": "auto"}),
+                "dequant_backend": (["auto", "triton", "pytorch"], {"default": "auto"}),
             },
         }
 
@@ -286,15 +287,16 @@ class CLIPLoaderGGUF:
         mmproj_files = [f for f in gguf_files if "mmproj" in f.lower()]
         return ["auto", "none"] + mmproj_files
 
-    def load_data(self, ckpt_paths, mmproj_path=None):
+    def load_data(self, ckpt_paths, mmproj_path=None, dequant_backend="auto"):
         use_dynamic = can_use_dynamic_vram()
+        use_triton = resolve_use_triton(dequant_backend)
         default_dtype = comfy.model_management.text_encoder_dtype() if use_dynamic else None
         clip_data = []
         for p in ckpt_paths:
             if p.endswith(".gguf"):
                 sd = gguf_clip_loader(p, mmproj_path=mmproj_path)
                 if use_dynamic:
-                    sd = convert_sd_for_dynamic_vram(sd, default_dtype=default_dtype)
+                    sd = convert_sd_for_dynamic_vram(sd, default_dtype=default_dtype, use_triton=use_triton)
             else:
                 sd = comfy.utils.load_torch_file(p, safe_load=True)
                 if "scaled_fp8" in sd: # NOTE: Scaled FP8 would require different custom ops, but only one can be active
@@ -302,12 +304,13 @@ class CLIPLoaderGGUF:
             clip_data.append(sd)
         return clip_data
 
-    def load_patcher(self, clip_paths, clip_type, clip_data):
+    def load_patcher(self, clip_paths, clip_type, clip_data, dequant_backend="auto"):
+        use_triton = resolve_use_triton(dequant_backend)
         clip = comfy.sd.load_text_encoder_state_dicts(
             clip_type = clip_type,
             state_dicts = clip_data,
             model_options = {
-                "custom_operations": GGMLOps,
+                "custom_operations": get_ggml_ops(use_triton),
                 "initial_device": comfy.model_management.text_encoder_offload_device()
             },
             embedding_directory = folder_paths.get_folder_paths("embeddings"),
@@ -317,11 +320,11 @@ class CLIPLoaderGGUF:
         clip.cond_stage_model.generate = _unsupported_gguf_generate
         return clip
 
-    def load_clip(self, clip_name, type="stable_diffusion", mmproj="auto"):
+    def load_clip(self, clip_name, type="stable_diffusion", mmproj="auto", dequant_backend="auto"):
         clip_path = folder_paths.get_full_path("clip", clip_name)
         mmproj_path = mmproj if mmproj in ("auto", "none", None) else folder_paths.get_full_path("clip", mmproj)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        return (self.load_patcher([clip_path], clip_type, self.load_data([clip_path], mmproj_path=mmproj_path)),)
+        return (self.load_patcher([clip_path], clip_type, self.load_data([clip_path], mmproj_path=mmproj_path, dequant_backend=dequant_backend), dequant_backend=dequant_backend),)
 
 class DualCLIPLoaderGGUF(CLIPLoaderGGUF):
     @classmethod

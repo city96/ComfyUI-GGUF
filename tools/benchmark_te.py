@@ -78,9 +78,10 @@ def _worker(args):
         )
     else:
         pkg = importlib.import_module(f"{pkg_name}.nodes")
+        backend = "pytorch" if args.worker_triton == "off" else "auto"
         loader = pkg.CLIPLoaderGGUF()
-        clip_data = loader.load_data([args.model], mmproj_path=args.mmproj)
-        clip = loader.load_patcher([args.model], clip_type, clip_data)
+        clip_data = loader.load_data([args.model], mmproj_path=args.mmproj, dequant_backend=backend)
+        clip = loader.load_patcher([args.model], clip_type, clip_data, dequant_backend=backend)
     t_load = time.perf_counter() - t0
 
     tokens = clip.tokenize(args.prompt)
@@ -123,6 +124,7 @@ def _worker(args):
     )
     result = {
         "mode": args.worker_mode,
+        "triton": args.worker_triton,
         "model": os.path.basename(args.model),
         "patcher": type(clip.patcher).__name__,
         "load_s": t_load,
@@ -135,13 +137,14 @@ def _worker(args):
         json.dump(result, f)
 
 
-def _run_subprocess(tag, mode, model_path, args, tmpdir):
+def _run_subprocess(tag, mode, model_path, args, tmpdir, triton_mode="on"):
     out_json = os.path.join(tmpdir, f"{tag}.json")
     out_tensor = os.path.join(tmpdir, f"{tag}.pt")
     cmd = [
         sys.executable,
         os.path.abspath(__file__),
         "--worker-mode", mode,
+        "--worker-triton", triton_mode,
         "--model", model_path,
         "--clip-type", args.clip_type,
         "--mmproj", args.mmproj,
@@ -151,7 +154,8 @@ def _run_subprocess(tag, mode, model_path, args, tmpdir):
         "--out-json", out_json,
         "--out-tensor", out_tensor,
     ]
-    print(f"Running [{mode}] on {os.path.basename(model_path)} ...", flush=True)
+    label = mode if mode == "safetensors" else f"{mode}/triton={triton_mode}"
+    print(f"Running [{label}] on {os.path.basename(model_path)} ...", flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if not os.path.exists(out_json):
         sys.stderr.write(proc.stdout)
@@ -196,6 +200,16 @@ def _print_table(headers, rows):
     print()
 
 
+def _warm_os_cache(paths):
+    for p in paths:
+        if not p or not os.path.isfile(p):
+            continue
+        print(f"Pre-warming OS cache: {os.path.basename(p)} ...", flush=True)
+        with open(p, "rb") as f:
+            while f.read(64 * 1024 * 1024):
+                pass
+
+
 def main():
     default_comfy = os.path.abspath(
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..")
@@ -214,9 +228,13 @@ def main():
     parser.add_argument("--prompt", default=_DEFAULT_PROMPT, help="Prompt text to encode")
     parser.add_argument("--runs", type=int, default=2, help="Number of warm encode runs to average (default: 2)")
     parser.add_argument("--only-dynamic", action="store_true", help="Skip Legacy GGUFModelPatcher runs for GGUF models")
+    parser.add_argument("--compare-triton", action="store_true", help="Compare Triton vs PyTorch fallback dequant for each GGUF")
+    parser.add_argument("--no-triton", action="store_true", help="Disable Triton dequant kernels (force PyTorch fallback)")
+    parser.add_argument("--warm-cache", action="store_true", help="Pre-read model files into OS RAM cache so all Enc 1 runs start on equal footing")
     parser.add_argument("--comfy-dir", default=default_comfy, help="Path to ComfyUI root directory")
     # Internal worker flags
     parser.add_argument("--worker-mode", choices=["dynamic", "legacy", "safetensors"], default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--worker-triton", choices=["on", "off"], default="on", help=argparse.SUPPRESS)
     parser.add_argument("--out-json", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--out-tensor", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -228,37 +246,56 @@ def main():
 
     import torch
 
+    if args.warm_cache:
+        cache_paths = list(args.model)
+        if args.mmproj and os.path.isfile(args.mmproj):
+            cache_paths.append(args.mmproj)
+        _warm_os_cache(cache_paths)
+
     runs = []
+    triton_default = "off" if args.no_triton else "on"
     with tempfile.TemporaryDirectory(prefix="gguf_bench_") as tmpdir:
         idx = 0
         for path in args.model:
             if path.lower().endswith(".gguf"):
-                if not args.only_dynamic:
-                    runs.append(_run_subprocess(f"run_{idx}_leg", "legacy", path, args, tmpdir))
+                if args.compare_triton:
+                    runs.append(_run_subprocess(f"run_{idx}_dyn_tr", "dynamic", path, args, tmpdir, triton_mode="on"))
                     idx += 1
-                runs.append(_run_subprocess(f"run_{idx}_dyn", "dynamic", path, args, tmpdir))
-                idx += 1
+                    runs.append(_run_subprocess(f"run_{idx}_dyn_pt", "dynamic", path, args, tmpdir, triton_mode="off"))
+                    idx += 1
+                else:
+                    runs.append(_run_subprocess(f"run_{idx}_dyn", "dynamic", path, args, tmpdir, triton_mode=triton_default))
+                    idx += 1
+                if not args.only_dynamic:
+                    runs.append(_run_subprocess(f"run_{idx}_leg", "legacy", path, args, tmpdir, triton_mode=triton_default))
+                    idx += 1
             else:
-                runs.append(_run_subprocess(f"run_{idx}_sft", "safetensors", path, args, tmpdir))
+                runs.append(_run_subprocess(f"run_{idx}_sft", "safetensors", path, args, tmpdir, triton_mode="on"))
                 idx += 1
 
         tensors = [torch.load(r["tensor_path"], weights_only=True) for r in runs]
 
-    # Pick baseline: first safetensors model if present, else first run
-    base_idx = next((i for i, r in enumerate(runs) if r["mode"] == "safetensors"), 0)
+    # Pick baseline: first safetensors model if present, else PyTorch/Legacy fallback, else first run
+    base_idx = next((i for i, r in enumerate(runs) if r["mode"] == "safetensors"), None)
+    if base_idx is None and args.compare_triton:
+        base_idx = next((i for i, r in enumerate(runs) if r["mode"] == "dynamic" and r.get("triton") == "off"), 0)
+    elif base_idx is None:
+        base_idx = next((i for i, r in enumerate(runs) if r["mode"] == "legacy"), 0)
     base_run = runs[base_idx]
     base_t = tensors[base_idx]
 
-    mode_label = {
-        "legacy": "GGUF Legacy",
-        "dynamic": "GGUF Dynamic",
-        "safetensors": "Safetensors",
-    }
+    def _mode_label(r):
+        if r["mode"] == "safetensors":
+            return "Safetensors"
+        base_name = "GGUF Legacy" if r["mode"] == "legacy" else "GGUF Dynamic"
+        if args.compare_triton or args.no_triton:
+            return f"{base_name} ({'Triton' if r.get('triton') == 'on' else 'PyTorch'})"
+        return base_name
 
     print(
         f"\nCLIPType: {args.clip_type} | Cond shape: {tuple(base_run['shape'])} | "
         f"Embed shape: {tuple(base_run['embed_shape']) if base_run['embed_shape'] else 'n/a'} | "
-        f"Baseline: {base_run['model']} ({mode_label[base_run['mode']]})"
+        f"Baseline: {base_run['model']} ({_mode_label(base_run)})"
     )
 
     headers = [
@@ -279,7 +316,7 @@ def main():
         cnd_diff, cnd_cos = _accuracy(t["cond"], base_t["cond"])
         rows.append([
             r["model"],
-            mode_label[r["mode"]],
+            _mode_label(r),
             f"{r['load_s']:.3f}",
             f"{r['encode1_s']:.3f}",
             f"{r['encode_warm_s']:.3f}",
