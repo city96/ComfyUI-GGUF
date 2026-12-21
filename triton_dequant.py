@@ -1,4 +1,4 @@
-# Fused Triton dequantization kernels for bit-packed GGUF K-quant & IQ formats (Q4_K, Q6_K, Q5_K, Q3_K, Q2_K, IQ4_XS).
+# Fused Triton dequantization kernels for bit-packed GGUF formats (Q8_0, Q4_K, Q6_K, Q5_K, Q3_K, Q2_K, IQ4_XS).
 # Optional acceleration: falls back cleanly to pure-PyTorch dequant.py when Triton or CUDA is unavailable.
 import torch
 
@@ -328,6 +328,42 @@ def dequantize_q2_k_triton(blocks: torch.Tensor, dtype=None) -> torch.Tensor:
     BLOCKS_PER_PROG = 4
     grid = (triton.cdiv(n_blocks, BLOCKS_PER_PROG),)
     _dequant_q2_k_kernel[grid](src, out, n_blocks, BLOCKS_PER_PROG=BLOCKS_PER_PROG)
+    return out
+
+
+if TRITON_AVAILABLE:
+    @triton.jit
+    def _dequant_q8_0_kernel(
+        src_ptr,
+        dst_ptr,
+        n_blocks,
+        BLOCKS_PER_PROG: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        blk_ids = pid * BLOCKS_PER_PROG + tl.arange(0, BLOCKS_PER_PROG)
+        blk_mask = blk_ids < n_blocks
+        base = blk_ids[:, None] * 34
+
+        d0 = tl.load(src_ptr + base + 0, mask=blk_mask[:, None], other=0).to(tl.uint16)
+        d1 = tl.load(src_ptr + base + 1, mask=blk_mask[:, None], other=0).to(tl.uint16)
+        d = (d0 | (d1 << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+
+        elem = tl.arange(0, 32)[None, :]
+        q = tl.load(src_ptr + base + 2 + elem, mask=blk_mask[:, None], other=0).to(tl.int8, bitcast=True).to(tl.float32)
+
+        out = d * q
+        out_offs = blk_ids[:, None] * 32 + elem
+        tl.store(dst_ptr + out_offs, out.to(dst_ptr.dtype.element_ty), mask=blk_mask[:, None])
+
+
+def dequantize_q8_0_triton(blocks: torch.Tensor, dtype=None) -> torch.Tensor:
+    n_blocks = blocks.shape[0]
+    out_dtype = torch.float16 if dtype is None else dtype
+    out = torch.empty((n_blocks, 32), device=blocks.device, dtype=out_dtype)
+    src = blocks.contiguous().view(-1)
+    BLOCKS_PER_PROG = 32
+    grid = (triton.cdiv(n_blocks, BLOCKS_PER_PROG),)
+    _dequant_q8_0_kernel[grid](src, out, n_blocks, BLOCKS_PER_PROG=BLOCKS_PER_PROG)
     return out
 
 

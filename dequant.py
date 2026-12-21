@@ -5,6 +5,7 @@ from tqdm import tqdm
 
 from .triton_dequant import (
     TRITON_AVAILABLE,
+    dequantize_q8_0_triton,
     dequantize_q4_k_triton,
     dequantize_q6_k_triton,
     dequantize_q5_k_triton,
@@ -341,6 +342,7 @@ dequantize_functions = {
 }
 
 _TRITON_DEQUANT_FUNCTIONS = {
+    gguf.GGMLQuantizationType.Q8_0: dequantize_q8_0_triton,
     gguf.GGMLQuantizationType.Q4_K: dequantize_q4_k_triton,
     gguf.GGMLQuantizationType.Q6_K: dequantize_q6_k_triton,
     gguf.GGMLQuantizationType.Q5_K: dequantize_q5_k_triton,
