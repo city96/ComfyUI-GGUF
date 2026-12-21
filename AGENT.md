@@ -55,9 +55,44 @@ This fork focuses on making **GGUF Text Encoders (TE)** fast, memory-efficient, 
   - `tools/inject_connector_gguf.py`: Surgically copies an existing quantized `.gguf` verbatim and appends `text_connector.*` tensors from `.safetensors` (no re-quantization, zero ComfyUI dependency).
   - `tools/convert_ph3_gguf.py`: End-to-end `llama.cpp` `convert_hf_to_gguf.py` + optional `llama-quantize` + automatic `text_connector.*` re-injection (works with stock `llama.cpp`, no patching required).
 
-### 7. Explicit Guard for `TextGenerate` / `TextGenerateV2` (`nodes.py`)
-- **Cause:** Text generation runs 1 forward pass per token (hundreds of passes, capping pure-PyTorch `dequant.py` at ~2–5 tok/s) and hits two issues on tied-embedding LLMs like Qwen3: (1) `BaseQwen3.logits()` passes `embed_tokens` directly to ComfyUI's `cast_bias_weight`, and (2) `GGMLOps` does not wrap `RMSNorm`, so `GGMLTensor` propagates onto activations where upstream `GGMLTensor.clone()` returns `self`.
-- **Fix:** Attached `_unsupported_gguf_generate` to `clip.cond_stage_model.generate` in `CLIPLoaderGGUF.load_patcher()` (on `cond_stage_model` so it survives `clip.clone()`) to fail immediately with a clear `NotImplementedError` instead of a cryptic PyTorch traceback.
+### 7. Native Dynamic VRAM (`ModelPatcherDynamic` / `comfy_aimdo`), `fast_disk=True`, & Fused Triton Dequant (`ops.py`, `loader.py`, `triton_dequant.py`, `nodes.py`)
+- Registered `GGMLLayout(QuantizedLayout)` with `comfy.quant_ops.register_layout_class("GGMLLayout", GGMLLayout)` and `convert_sd_for_dynamic_vram()`, keeping unquantized `F32`/`F16`/`BF16` tensors as plain `torch.Tensor` and attaching `TensorFileSlice` (`tensor.data_offset` is already absolute) for `fast_disk=True` direct NVMe streaming into `aimdo` `HostBuffer`/VRAM.
+- Added optional fused `@triton.jit` dequant kernels (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `IQ4_XS`; `max_diff = 0.0` in fp32 vs PyTorch, 6–9× raw kernel speedup) and per-model `dequant_backend` (`auto`/`triton`/`pytorch`). Kept `Q8_0` on PyTorch `d * x` (avoids launch overhead on 1-op `Q8_0`).
+- Added `tools/strip_gguf_layers.py` (lossless trailing-layer / `output.weight` trimmer) and `tools/benchmark_te.py` (isolated-subprocess TE speed & accuracy benchmark).
+- **Result (RTX 3070 8 GB):** `Qwen3-4B-UD-Q4_K_XL.gguf` warm TE `0.196s` (faster than native CUDA INT8 `0.205s`); `Qwen3-VL-32B-pruned-Q4_K_M.gguf` warm TE `3.059s` (legacy) → `1.201s` (Dynamic + Triton + `fast_disk`, 2.55× faster).
+
+### 8. Zero-Dependency NVRTC CUDA `__dp4a` `M = 1` GEMV, Fused `logits()`, & CUDA Graphs (`cuda_gemv.py`, `ops.py`, `nodes.py`)
+- Enabled `Text Generate` under Dynamic VRAM (`--disable-dynamic-vram` legacy mode keeps the explicit `_unsupported_gguf_generate` guard).
+- Added self-contained NVRTC-compiled CUDA C++ `__dp4a` `M = 1` GEMV kernels (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`) using PyTorch's bundled `nvrtc64_*.dll` / `libnvrtc.so*` + system NVIDIA driver (`nvcuda.dll` / `libcuda.so.1`) via `ctypes` — zero `nvcc`, zero MSVC/gcc, ~110 ms compile, 100% CUDA Graph compatible, automatic fallback to Triton GEMV → PyTorch.
+- Enabled ComfyUI's built-in `FixedKV` + `prefetch_dynamic_vbars` + `graph_dynamic_vbar_blocks` on `Llama2_`-based GGUF TEs (`_enable_llama_cuda_graphs`), routed `BaseGenerate.logits()` through fused `M = 1` GEMV (`_patch_gguf_logits`, eliminating 1.5–3.1 GB FP32 dequant spikes per token), and added `_patch_missing_mmproj_guard()` so passing an image without `mmproj` raises a clear `RuntimeError` instead of encoding zeros.
+- **Result (RTX 3070 8 GB):** `Qwen3-4B-UD-Q4_K_XL.gguf` `Text Generate` `2.7 tok/s` (PyTorch) → `35.1 tok/s` (Triton + CUDA Graphs) → **`97.2 tok/s` steady-state** (9.4× faster than native CUDA INT8 `10.3 tok/s`); `Qwen3-4B-UD-Q8_K_XL.gguf` **`63.8 tok/s`**; `Qwen3-VL-4B-Q4_K_M` **`93.1 it/s` peak**; `Qwen3.5-9B-UD-Q4_K_XL.gguf` **`52.0 it/s`**; `Qwen3.5-9B-Q8_0.gguf` **`7.63 it/s`** (matches native INT8 `mtp=False` `9.2 it/s` proportionally to file size).
+
+---
+
+## Debugging Postmortems & Lessons Learned
+
+### Bug 1: `BF16` Weights Staged at 2× Size (`FP32`) in VBAR + 1.7 GB Missing-Weight FP32 Zeros (`ops.py`)
+- **Symptom:** `Qwen3-4B-UD-Q8_K_XL.gguf` (4.71 GB on disk) staged **`6,395 MB`** in `ModelPatcherDynamic` (vs `4,211 MB` for `qwen_3_4b_int8.safetensors`) and spilled out of 8 GB VRAM during `Text Generate` (`7.3 tok/s`). Similarly, `Qwen3.5-9B` without `mmproj` staged `1,738 MB` of empty `visual.*` weights.
+- **How we found it:**
+  1. Inspected GGUF tensor sizes by dtype: `Qwen3-4B-UD-Q8_K_XL.gguf` had `1,656 MB` of `BF16` weights (`token_embd` + 25 sensitive MLP layers) and `3,394 MB` of `Q8_0` = `5,051 MB` total, leaving ~1.58 GB unaccounted for.
+  2. Printed per-module `m._v[2]` staged sizes after `clip.load_model()` and compared against `qwen_3_4b_int8.safetensors`: `embed_tokens` (`151936 × 2560`, `BF16`) was `1,483.8 MiB` (4 bytes/elem!) on GGUF vs `741.9 MiB` (2 bytes/elem) on safetensors, and every `BF16` MLP weight was `95.0 MiB` instead of `47.5 MiB`.
+  3. Traced `comfy/model_patcher.py` (`vram_aligned_size` geometry calculation): `model_dtype = getattr(m, param_key + "_comfy_model_dtype", None) or weight.dtype`. Because `GGMLLayer.ggml_load_from_state_dict()` replaced `self.weight` without updating `self.weight_comfy_model_dtype`, it remained `torch.float32`, causing `ModelPatcherDynamic` to stage every non-quantized `BF16`/`FP16` tensor as `FP32`.
+  4. Also inspected missing `visual.*` weights in `ggml_load_from_state_dict()`: `torch.zeros(self.in_features, self.out_features)` both allocated `float32` CPU RAM and had transposed `(in_features, out_features)` dimensions.
+- **Fix:**
+  - In `ggml_load_from_state_dict()`, set `self.weight_comfy_model_dtype = v.dtype` (and `bias_comfy_model_dtype = v.dtype`) when loading non-quantized tensors.
+  - Allocate missing `Linear` weights as `(self.out_features, self.in_features)` in `torch.float16` on `device="meta"` under Dynamic VRAM (`0 MB` CPU RAM; ComfyUI's `materialize_meta_param` handles on-demand materialization if ever invoked).
+- **Impact:** `Qwen3-4B-UD-Q8_K_XL.gguf` staged VRAM dropped `6,395 MB → 4,816 MB` (−1,579 MB) and `Text Generate` jumped `7.3 → 63.8 tok/s` (8.7× faster). `Qwen3.5-9B` without `mmproj` saved 1.7 GB CPU RAM and 861 MB VBAR staging.
+
+### Bug 2: `GGMLOps.Embedding.host_rows()` Triggering 520 ms/tok CPU Full-Table Dequant (`ops.py`)
+- **Symptom:** On `Qwen3.5-9B-Q8_0.gguf` (`9,952 MB` staged, spilling to RAM on 8 GB VRAM), `Text Generate` ran at **`1.05 s/it` (~1.3 tok/s)**, whereas `qwen3.5_9b_int8_convrot.safetensors` (`9,031 MB` staged, `mtp=False`) ran at **`9.2–10.5 it/s`** (~7–10× faster despite nearly identical size).
+- **How we found it:**
+  1. Verified VBAR residency, `miss_MB/tok`, `fast_disk`, `read_file_slice`, `steal_pin`, and `cudaHostRegister` side by side on both models — **all were nearly identical** (`miss_MB`: `2,811 MB/tok` vs `2,645 MB/tok`, `registered_pins`: `120` vs `103`, `steal_pin = 0`, `alloc_retries = 0`).
+  2. Ran `torch.profiler` (CPU + CUDA) on `Qwen3.5-9B-Q8_0.gguf` decode: `Self CUDA time total` was only **`236 ms/tok`** (`Memcpy HtoD = 132 ms/tok`, `gemv_q8_0 = 17 ms/tok`), while `Self CPU time total` was **`713 ms/tok`**, with `aten::mul` spending **`1.588 s`** on CPU across 4 tokens.
+  3. Hooked `dequantize_blocks_Q8_0` **specifically during pure decode tokens (steps 5–6, excluding prefill)** and logged `(blocks.device, blocks.shape, ms)`: immediately caught **`('cpu', (31784960, 34), 520.4 ms)`** once per token (`31,784,960 × 32 = 248,320 × 4,096` = the entire `embed_tokens` table!).
+  4. Traced the caller: when `embed_tokens` is evicted from VRAM, ComfyUI calls `embed.host_rows(token_id)`. `MixedPrecisionOp.Embedding` overrides `host_rows()` for quantized tensors, but `GGMLOps.Embedding` (subclassing `manual_cast.Embedding`) did not — so `manual_cast.Embedding.host_rows()` ran `self.weight[idx]` on our `GGMLLayout` `QuantizedTensor`, falling through to `_dequant_and_fallback` and dequantizing all 248k rows (`1.08 GB → 2.03 GB`) on CPU every token.
+- **Fix:** Overrode `GGMLOps.Embedding.host_rows()` (4 lines) to delegate to our row-indexed `forward_comfy_cast_weights()` whenever `_is_ggml_qt(self.weight)` is True (`~0.05 ms` instead of `520 ms`).
+- **Impact:** `Qwen3.5-9B-Q8_0.gguf` jumped **`1.31 → 7.63 it/s` steady-state (5.8× faster)**, matching native `INT8` (`mtp=False`) at full PCIe 4.0 bandwidth.
+- **Lesson for future profiling:** When a spilled Dynamic VRAM model is much slower than PCIe math predicts, always compare **`Self CUDA` vs `Self CPU`** in `torch.profiler` and hook dequant functions **only on steady-state decode steps (after prefill)** so prefill calls don't mask a single-call CPU dequant fallback.
 
 ---
 
