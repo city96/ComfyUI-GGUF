@@ -283,9 +283,8 @@ class CLIPLoaderGGUF:
     @classmethod
     def get_mmproj_filename_list(s):
         gguf_files = sorted(folder_paths.get_filename_list("clip_gguf"))
-        mmproj_first = [f for f in gguf_files if "mmproj" in f.lower()]
-        others = [f for f in gguf_files if "mmproj" not in f.lower()]
-        return ["auto", "none"] + mmproj_first + others
+        mmproj_files = [f for f in gguf_files if "mmproj" in f.lower()]
+        return ["auto", "none"] + mmproj_files
 
     def load_data(self, ckpt_paths, mmproj_path=None):
         clip_data = []

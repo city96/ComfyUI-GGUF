@@ -522,17 +522,23 @@ def _find_mmproj_path(path, required=True):
     tenc = os.path.splitext(tenc_fname)[0].lower()
     tenc = strip_quant_suffix(tenc)
 
-    # try and find matching mmproj
+    # try and find matching mmproj (in the same folder or an "mmproj" subfolder)
     target = []
     root = os.path.dirname(path)
-    for fname in sorted(os.listdir(root)):
-        name, ext = os.path.splitext(fname)
-        if ext.lower() != ".gguf":
-            continue
-        if "mmproj" not in name.lower():
-            continue
-        if tenc in name.lower():
-            target.append(fname)
+    search_dirs = [root]
+    mmproj_dir = os.path.join(root, "mmproj")
+    if os.path.isdir(mmproj_dir):
+        search_dirs.append(mmproj_dir)
+    for d in search_dirs:
+        in_mmproj_dir = (d == mmproj_dir)
+        for fname in sorted(os.listdir(d)):
+            name, ext = os.path.splitext(fname)
+            if ext.lower() != ".gguf":
+                continue
+            if not in_mmproj_dir and "mmproj" not in name.lower():
+                continue
+            if tenc in name.lower():
+                target.append(os.path.join(d, fname))
 
     if len(target) == 0:
         if required:
@@ -541,8 +547,8 @@ def _find_mmproj_path(path, required=True):
             logging.info(f"No matching mmproj file found for '{tenc_fname}', loading text encoder only.")
         return None
     if len(target) > 1:
-        logging.warning(f"Ambiguous mmproj for text encoder '{tenc_fname}', using '{target[0]}' (or select one explicitly in CLIPLoaderGGUF).")
-    return os.path.join(root, target[0])
+        logging.warning(f"Ambiguous mmproj for text encoder '{tenc_fname}', using '{os.path.basename(target[0])}' (or select one explicitly in CLIPLoaderGGUF).")
+    return target[0]
 
 def gguf_mmproj_loader(path, arch="qwen2vl", mmproj_path=None):
     # Reverse version of Qwen2VLVisionModel / Qwen3VLVisionModel.modify_tensors
