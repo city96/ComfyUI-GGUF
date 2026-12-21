@@ -882,9 +882,16 @@ def resolve_mmproj_sidecar(text_encoder_path, selection=MMPROJ_SELECTION_AUTO):
             return MmprojSelection("explicit", name=requested)
 
         # Relative selection: looked up next to the encoder (root-level behavior).
+        # Reject paths with directory components — only bare filenames are
+        # accepted here. Absolute paths are handled above; directory traversal
+        # like ../other/mmproj-x.gguf must not pass on a basename match alone.
+        if requested != os.path.basename(requested):
+            raise FileNotFoundError(
+                f"The selected mmproj '{requested}' must be a bare file name, "
+                f"not a path with directory components."
+            )
         candidates = list_mmproj_sidecars(text_encoder_path)
-        resolved = os.path.join(root, requested)
-        if os.path.basename(resolved) not in candidates:
+        if requested not in candidates:
             raise FileNotFoundError(
                 f"The selected mmproj '{requested}' is not a vision projector next to "
                 f"text encoder '{tenc_fname}'. Available: "

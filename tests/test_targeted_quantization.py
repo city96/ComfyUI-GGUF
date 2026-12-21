@@ -3357,22 +3357,40 @@ class MmprojSelectionTests(unittest.TestCase):
             encoder = self._write(
                 temp_dir, "mmproj-Qwen3.5-4B-F16.gguf", "mmproj-Qwen3.5-4B-Q8_0.gguf"
             )
-            selected = self.loader.resolve_mmproj_sidecar(encoder)
+            # Mock os.listdir with Q8_0 first to prove Auto preserves directory
+            # order rather than sorting. The encoder name matches both projectors;
+            # the first in directory order wins.
+            listing = [
+                "Qwen3.5-4B-Q8_0.gguf",
+                "mmproj-Qwen3.5-4B-Q8_0.gguf",
+                "mmproj-Qwen3.5-4B-F16.gguf",
+                "Qwen3.5-4B-Q4_K_M.gguf",
+            ]
+            with mock.patch.object(self.loader.os, "listdir", return_value=listing):
+                selected = self.loader.resolve_mmproj_sidecar(encoder)
 
         self.assertEqual(selected.status, "auto")
-        self.assertEqual(selected.name, "mmproj-Qwen3.5-4B-F16.gguf")
+        self.assertEqual(selected.name, "mmproj-Qwen3.5-4B-Q8_0.gguf")
 
     def test_ambiguous_auto_matches_keep_using_the_first_candidate(self):
         with TemporaryDirectory() as temp_dir:
             encoder = self._write(
                 temp_dir, "mmproj-Qwen3.5-4B-F16.gguf", "mmproj-Qwen3.5-4B-Q8_0.gguf"
             )
-            # Both projectors match, so the historical first-match rule still applies.
-            with self.assertLogs(level="ERROR") as logs:
-                selected = self.loader.resolve_mmproj_sidecar(encoder)
+            # Both projectors match. Mock os.listdir with Q8_0 first to verify
+            # the historical first-match rule follows directory order, not sort order.
+            listing = [
+                "Qwen3.5-4B-Q8_0.gguf",
+                "mmproj-Qwen3.5-4B-Q8_0.gguf",
+                "mmproj-Qwen3.5-4B-F16.gguf",
+                "Qwen3.5-4B-Q4_K_M.gguf",
+            ]
+            with mock.patch.object(self.loader.os, "listdir", return_value=listing):
+                with self.assertLogs(level="ERROR") as logs:
+                    selected = self.loader.resolve_mmproj_sidecar(encoder)
 
-        self.assertEqual(selected.name, "mmproj-Qwen3.5-4B-F16.gguf")
-        self.assertEqual(selected.candidates, ("mmproj-Qwen3.5-4B-F16.gguf", "mmproj-Qwen3.5-4B-Q8_0.gguf"))
+        self.assertEqual(selected.name, "mmproj-Qwen3.5-4B-Q8_0.gguf")
+        self.assertEqual(selected.candidates, ("mmproj-Qwen3.5-4B-Q8_0.gguf", "mmproj-Qwen3.5-4B-F16.gguf"))
         self.assertTrue(any("Ambiguous mmproj" in message for message in logs.output))
 
     def test_missing_sidecar_is_reported_without_a_name(self):
@@ -3401,6 +3419,21 @@ class MmprojSelectionTests(unittest.TestCase):
             encoder = self._write(temp_dir, "mmproj-Qwen3.5-4B-F16.gguf")
             with self.assertRaisesRegex(FileNotFoundError, "is not a vision projector"):
                 self.loader.resolve_mmproj_sidecar(encoder, "mmproj-Other-Q8_0.gguf")
+
+    def test_explicit_relative_selection_with_directory_parts_is_rejected(self):
+        """A relative path with directory components must not pass on a
+        basename match alone — it could load a file outside the sidecar
+        directory (path traversal)."""
+        with TemporaryDirectory() as temp_dir:
+            encoder = self._write(temp_dir, "mmproj-Qwen3.5-4B-F16.gguf")
+            with self.assertRaisesRegex(FileNotFoundError, "bare file name"):
+                self.loader.resolve_mmproj_sidecar(
+                    encoder, "../other/mmproj-Qwen3.5-4B-F16.gguf"
+                )
+            with self.assertRaisesRegex(FileNotFoundError, "bare file name"):
+                self.loader.resolve_mmproj_sidecar(
+                    encoder, "subdir/mmproj-Qwen3.5-4B-F16.gguf"
+                )
 
     def test_off_disables_the_projector_without_reading_the_folder(self):
         with TemporaryDirectory() as temp_dir:

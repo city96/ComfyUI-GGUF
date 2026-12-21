@@ -8,7 +8,10 @@ Use this node when DynamicVRAM is enabled and the text encoder benefits from dem
 
 - **mmproj_name**: Optional. **Auto** (default) matches a `mmproj-*.gguf` sidecar
   next to the selected encoder by file name. Pick a listed file to load that
-  exact projector, or **Off** to skip the vision projector entirely.
+  exact projector, or **Off** to skip vision projectors entirely.
+
+Only vision-language encoders (Qwen2-VL, Qwen3-VL, Qwen3.5) load a projector.
+Other encoder families (llama, Qwen3, Gemma3, Gemma4, T5) ignore this setting.
 
 ## Outputs
 

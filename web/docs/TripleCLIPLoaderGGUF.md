@@ -20,6 +20,9 @@ tower from a separate `mmproj-*.gguf` file.
   selected encoder by file name. Pick a listed file to load that exact
   projector for every encoder, or **Off** to skip vision projectors entirely.
 
+Only vision-language encoders (Qwen2-VL, Qwen3-VL, Qwen3.5) load a projector.
+Other encoder families (llama, Qwen3, Gemma3, Gemma4, T5) ignore this setting.
+
 When **Auto** finds more than one match for an encoder, the loader logs the
 ambiguity and uses the first one; choose a file explicitly to remove the
 guesswork.

@@ -10,6 +10,9 @@ Use this node when DynamicVRAM is enabled and your workflow requires four CLIP/t
   next to each selected encoder by file name. Pick a listed file to load that
   exact projector, or **Off** to skip vision projectors entirely.
 
+Only vision-language encoders (Qwen2-VL, Qwen3-VL, Qwen3.5) load a projector.
+Other encoder families (llama, Qwen3, Gemma3, Gemma4, T5) ignore this setting.
+
 ## Outputs
 
 - **CLIP**: The combined text encoders.
