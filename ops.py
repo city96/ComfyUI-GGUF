@@ -8,15 +8,17 @@ import comfy.ops
 import comfy.lora
 import comfy.model_management
 from .dequant import dequantize_tensor, dequantize, dequantize_functions, is_quantized, is_torch_compatible, TRITON_AVAILABLE
+from .triton_dequant import fused_ggml_gemv_triton
 
 try:
     import comfy.memory_management
-    from comfy.quant_ops import QuantizedTensor, QuantizedLayout, register_layout_class, _CK_AVAILABLE
+    from comfy.quant_ops import QuantizedTensor, QuantizedLayout, register_layout_class, register_layout_op, _CK_AVAILABLE
 except Exception:
     _CK_AVAILABLE = False
     QuantizedTensor = None
     QuantizedLayout = object
     register_layout_class = None
+    register_layout_op = None
 
 if _CK_AVAILABLE and QuantizedTensor is not None:
     class GGMLLayout(QuantizedLayout):
@@ -65,6 +67,27 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
             return {"weight": qdata}
 
     register_layout_class("GGMLLayout", GGMLLayout)
+
+    @register_layout_op(torch.ops.aten.linear.default, GGMLLayout)
+    def _ggml_aten_linear(qt, args, kwargs):
+        input_t = args[0]
+        weight_t = args[1]
+        bias_t = args[2] if len(args) > 2 else kwargs.get("bias", None)
+        if (
+            isinstance(weight_t, QuantizedTensor)
+            and weight_t._layout_cls == "GGMLLayout"
+            and weight_t._params.use_triton
+        ):
+            out = fused_ggml_gemv_triton(
+                input_t,
+                weight_t._qdata,
+                weight_t._params.tensor_type,
+                weight_t._params.orig_shape,
+                bias=bias_t,
+            )
+            if out is not None:
+                return out
+        return QuantizedTensor._dequant_and_fallback(torch.ops.aten.linear.default, args, kwargs)
 else:
     GGMLLayout = None
 
@@ -357,6 +380,29 @@ class GGMLOps(comfy.ops.manual_cast):
             self.bias = None
             self.weight_comfy_model_dtype = dtype
             self.bias_comfy_model_dtype = dtype
+
+        def forward_comfy_cast_weights(self, input):
+            if (
+                input.numel() == self.in_features
+                and _is_ggml_qt(self.weight)
+                and self.weight._params.use_triton
+            ):
+                with comfy.ops.CastBiasWeightContext(
+                    self, input, dtype=self.weight.dtype, bias_dtype=input.dtype, offloadable=True
+                ) as (weight, bias):
+                    if _is_ggml_qt(weight):
+                        out = fused_ggml_gemv_triton(
+                            input,
+                            weight._qdata,
+                            weight._params.tensor_type,
+                            weight._params.orig_shape,
+                            bias=bias,
+                        )
+                        if out is not None:
+                            return out
+                        weight = weight.to(dtype=input.dtype).dequantize()
+                    return torch.nn.functional.linear(input, weight, bias)
+            return super().forward_comfy_cast_weights(input)
 
         def forward_ggml_cast_weights(self, input):
             weight, bias = self.cast_bias_weight(input)

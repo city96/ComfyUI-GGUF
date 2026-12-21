@@ -249,8 +249,8 @@ class UnetLoaderGGUFAdvanced(UnetLoaderGGUF):
 
 def _unsupported_gguf_generate(*args, **kwargs):
     raise NotImplementedError(
-        "ComfyUI-GGUF does not support Text Generate nodes yet. "
-        "Please use a native safetensors text encoder for text generation."
+        "ComfyUI-GGUF Text Generate requires Dynamic VRAM (comfy_aimdo + comfy_kitchen). "
+        "Remove --disable-dynamic-vram or use a native safetensors text encoder."
     )
 
 
@@ -317,7 +317,7 @@ class CLIPLoaderGGUF:
         )
         if not (can_use_dynamic_vram() and getattr(clip.patcher, "is_dynamic", lambda: False)()):
             clip.patcher = GGUFModelPatcher.clone(clip.patcher)
-        clip.cond_stage_model.generate = _unsupported_gguf_generate
+            clip.cond_stage_model.generate = _unsupported_gguf_generate
         return clip
 
     def load_clip(self, clip_name, type="stable_diffusion", mmproj="auto", dequant_backend="auto"):
