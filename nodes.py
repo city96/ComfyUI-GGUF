@@ -13,7 +13,7 @@ import comfy.model_patcher
 import comfy.model_management
 import folder_paths
 
-from .ops import GGMLOps, GGMLTensor, move_patch_to_device
+from .ops import GGMLOps, GGMLTensor, move_patch_to_device, can_use_dynamic_vram, convert_sd_for_dynamic_vram
 from .loader import gguf_sd_loader, gguf_clip_loader
 from .dequant import is_quantized, is_torch_compatible
 
@@ -287,10 +287,14 @@ class CLIPLoaderGGUF:
         return ["auto", "none"] + mmproj_files
 
     def load_data(self, ckpt_paths, mmproj_path=None):
+        use_dynamic = can_use_dynamic_vram()
+        default_dtype = comfy.model_management.text_encoder_dtype() if use_dynamic else None
         clip_data = []
         for p in ckpt_paths:
             if p.endswith(".gguf"):
                 sd = gguf_clip_loader(p, mmproj_path=mmproj_path)
+                if use_dynamic:
+                    sd = convert_sd_for_dynamic_vram(sd, default_dtype=default_dtype)
             else:
                 sd = comfy.utils.load_torch_file(p, safe_load=True)
                 if "scaled_fp8" in sd: # NOTE: Scaled FP8 would require different custom ops, but only one can be active
@@ -308,7 +312,8 @@ class CLIPLoaderGGUF:
             },
             embedding_directory = folder_paths.get_folder_paths("embeddings"),
         )
-        clip.patcher = GGUFModelPatcher.clone(clip.patcher)
+        if not (can_use_dynamic_vram() and getattr(clip.patcher, "is_dynamic", lambda: False)()):
+            clip.patcher = GGUFModelPatcher.clone(clip.patcher)
         clip.cond_stage_model.generate = _unsupported_gguf_generate
         return clip
 

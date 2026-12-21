@@ -1,4 +1,5 @@
 # (c) City96 || Apache-2.0 (apache.org/licenses/LICENSE-2.0)
+import dataclasses
 import gguf
 import torch
 import logging
@@ -6,7 +7,105 @@ import logging
 import comfy.ops
 import comfy.lora
 import comfy.model_management
-from .dequant import dequantize_tensor, is_quantized
+from .dequant import dequantize_tensor, dequantize, dequantize_functions, is_quantized, is_torch_compatible
+
+try:
+    import comfy.memory_management
+    from comfy.quant_ops import QuantizedTensor, QuantizedLayout, register_layout_class, _CK_AVAILABLE
+except Exception:
+    _CK_AVAILABLE = False
+    QuantizedTensor = None
+    QuantizedLayout = object
+    register_layout_class = None
+
+if _CK_AVAILABLE and QuantizedTensor is not None:
+    class GGMLLayout(QuantizedLayout):
+        @dataclasses.dataclass(frozen=True)
+        class Params:
+            orig_dtype: torch.dtype
+            orig_shape: tuple
+            tensor_type: object
+
+            def _tensor_fields(self):
+                return []
+
+            def to_device(self, device):
+                return self
+
+            def clone(self):
+                return self
+
+            def copy_from(self, src, non_blocking=False):
+                object.__setattr__(self, "orig_dtype", src.orig_dtype)
+                object.__setattr__(self, "orig_shape", src.orig_shape)
+                object.__setattr__(self, "tensor_type", src.tensor_type)
+
+        @classmethod
+        def quantize(cls, tensor, **kwargs):
+            raise NotImplementedError("GGMLLayout does not support runtime requantization")
+
+        @classmethod
+        def dequantize(cls, qdata, params):
+            qtype = params.tensor_type
+            dtype = params.orig_dtype
+            if qtype in dequantize_functions:
+                out = dequantize(qdata, qtype, params.orig_shape, dtype=None)
+                return out if (dtype is None or out.dtype == dtype) else out.to(dtype)
+            new = gguf.quants.dequantize(qdata.cpu().numpy(), qtype)
+            return torch.from_numpy(new).to(qdata.device, dtype=dtype)
+
+        @classmethod
+        def get_plain_tensors(cls, qtensor):
+            return (qtensor._qdata,)
+
+        @classmethod
+        def state_dict_tensors(cls, qdata, params):
+            return {"weight": qdata}
+
+    register_layout_class("GGMLLayout", GGMLLayout)
+else:
+    GGMLLayout = None
+
+
+def _is_ggml_qt(tensor):
+    return (
+        QuantizedTensor is not None
+        and GGMLLayout is not None
+        and isinstance(tensor, QuantizedTensor)
+        and tensor._layout_cls == "GGMLLayout"
+    )
+
+
+def can_use_dynamic_vram():
+    return (
+        _CK_AVAILABLE
+        and GGMLLayout is not None
+        and getattr(comfy.memory_management, "aimdo_enabled", False)
+    )
+
+
+def convert_sd_for_dynamic_vram(sd, default_dtype=torch.float16):
+    """Wrap GGMLTensor weights in QuantizedTensor(GGMLLayout) so ComfyUI's
+    ModelPatcherDynamic / comfy_aimdo can page, pin, and async-prefetch them natively."""
+    out = {}
+    for k, v in sd.items():
+        if isinstance(v, GGMLTensor):
+            qtype = getattr(v, "tensor_type", None)
+            raw = torch.Tensor(v.data)
+            if qtype in (None, gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16):
+                out[k] = raw
+            elif qtype == gguf.GGMLQuantizationType.BF16:
+                out[k] = raw.view(torch.bfloat16).reshape(v.tensor_shape)
+            else:
+                params = GGMLLayout.Params(
+                    orig_dtype=default_dtype,
+                    orig_shape=tuple(v.tensor_shape),
+                    tensor_type=qtype,
+                )
+                out[k] = QuantizedTensor(raw, "GGMLLayout", params)
+        else:
+            out[k] = v
+    return out
 
 def chained_hasattr(obj, chained_attr):
     probe = obj
@@ -110,7 +209,7 @@ class GGMLLayer(torch.nn.Module):
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         weight, bias = state_dict.get(f"{prefix}weight"), state_dict.get(f"{prefix}bias")
         # NOTE: using modified load for linear due to not initializing on creation, see GGMLOps todo
-        if self.is_ggml_quantized(weight=weight, bias=bias) or isinstance(self, torch.nn.Linear):
+        if self.is_ggml_quantized(weight=weight, bias=bias) or _is_ggml_qt(weight) or _is_ggml_qt(bias) or isinstance(self, torch.nn.Linear):
             return self.ggml_load_from_state_dict(state_dict, prefix, *args, **kwargs)
         # Not strictly required, but fixes embedding shape mismatch. Threshold set in loader.py
         if isinstance(self, torch.nn.Embedding) and self.weight.shape[0] >= (64 * 1024):
@@ -231,6 +330,8 @@ class GGMLOps(comfy.ops.manual_cast):
     Dequantize weights on the fly before doing the compute
     """
     class Linear(GGMLLayer, comfy.ops.manual_cast.Linear):
+        comfy_force_forward = True
+
         def __init__(self, in_features, out_features, bias=True, device=None, dtype=None):
             torch.nn.Module.__init__(self)
             # TODO: better workaround for reserved memory spike on windows
@@ -240,6 +341,8 @@ class GGMLOps(comfy.ops.manual_cast):
             self.out_features = out_features
             self.weight = None
             self.bias = None
+            self.weight_comfy_model_dtype = dtype
+            self.bias_comfy_model_dtype = dtype
 
         def forward_ggml_cast_weights(self, input):
             weight, bias = self.cast_bias_weight(input)
@@ -252,7 +355,15 @@ class GGMLOps(comfy.ops.manual_cast):
 
     class Embedding(GGMLLayer, comfy.ops.manual_cast.Embedding):
         def keep_on_cpu(self):
-            if self.weight is None or not self.is_ggml_quantized():
+            if self.weight is None:
+                return False
+            if _is_ggml_qt(self.weight):
+                if self.max_norm is not None:
+                    return False
+                oshape = self.weight._params.orig_shape
+                qdata = self.weight._qdata
+                return len(oshape) == 2 and oshape[0] >= (64 * 1024) and qdata.ndim == 2 and qdata.shape[0] == oshape[0]
+            if not self.is_ggml_quantized():
                 return False
             if getattr(self.weight, "patches", None) or self.max_norm is not None:
                 return False
@@ -268,6 +379,31 @@ class GGMLOps(comfy.ops.manual_cast):
             if self.keep_on_cpu():
                 return self
             return super()._apply(fn, recurse=recurse)
+
+        def forward_comfy_cast_weights(self, input, out_dtype=None):
+            if (
+                _is_ggml_qt(self.weight)
+                and self.max_norm is None
+                and not getattr(self, "weight_function", None)
+                and getattr(self, "weight_lowvram_function", None) is None
+            ):
+                qdata = self.weight._qdata
+                params = self.weight._params
+                oshape = params.orig_shape
+                if len(oshape) == 2 and qdata.ndim == 2 and qdata.shape[0] == oshape[0]:
+                    if qdata.device == input.device:
+                        rows = qdata[input]
+                    else:
+                        non_blocking = comfy.model_management.device_supports_non_blocking(input.device)
+                        rows = qdata[input.to(qdata.device)].to(input.device, non_blocking=non_blocking)
+                    target_dtype = out_dtype if out_dtype is not None else torch.float32
+                    row_params = GGMLLayout.Params(
+                        orig_dtype=target_dtype,
+                        orig_shape=(*input.shape, oshape[1]),
+                        tensor_type=params.tensor_type,
+                    )
+                    return GGMLLayout.dequantize(rows, row_params)
+            return super().forward_comfy_cast_weights(input, out_dtype=out_dtype)
 
         def forward_ggml_cast_weights(self, input, out_dtype=None):
             output_dtype = out_dtype
