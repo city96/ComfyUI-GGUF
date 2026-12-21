@@ -84,7 +84,7 @@ struct block_q8_1 {
     int32_t qs[8];
 };
 
-// Quantize input vector x[K] (dtype_id: 0=f32, 1=f16, 2=bf16) -> block_q8_1[K/32]
+// Quantize input matrix x[M, K] (dtype_id: 0=f32, 1=f16, 2=bf16) -> block_q8_1[M, K/32]
 extern "C" __global__ void quantize_q8_1(
     const void* __restrict__ x,
     block_q8_1* __restrict__ y,
@@ -92,9 +92,11 @@ extern "C" __global__ void quantize_q8_1(
     int dtype_id
 ) {
     int blk = blockIdx.x;
+    int m_idx = blockIdx.y;
     int tid = threadIdx.x; // 0..31
     int idx = blk * 32 + tid;
-    float v = (idx < K) ? load_scalar(x, idx, dtype_id) : 0.0f;
+    int y_blk = m_idx * gridDim.x + blk;
+    float v = (idx < K) ? load_scalar(x, m_idx * K + idx, dtype_id) : 0.0f;
 
     float amax = fabsf(v);
     #pragma unroll
@@ -121,11 +123,11 @@ extern "C" __global__ void quantize_q8_1(
     int b2 = __shfl_sync(0xffffffff, q & 0xFF, base + 2);
     int b3 = __shfl_sync(0xffffffff, q & 0xFF, base + 3);
     if (lane4 == 0) {
-        y[blk].qs[tid >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        y[y_blk].qs[tid >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
     }
     if (tid == 0) {
-        y[blk].d = d;
-        y[blk].s = d * (float)sum_q;
+        y[y_blk].d = d;
+        y[y_blk].s = d * (float)sum_q;
     }
 }
 
@@ -320,6 +322,64 @@ extern "C" __global__ void gemv_q6_k(
     if (tid == 0) {
         if (bias != nullptr) acc += load_scalar(bias, row, dtype_id);
         store_scalar(Y, row, acc, dtype_id);
+    }
+}
+
+// Q8_0 single-pass batched GEMV for M=1..8 (34 bytes / 32 elems), 1 warp per row, 4 rows per CTA
+extern "C" __global__ void gemv_q8_0_m8(
+    const uint8_t* __restrict__ W,
+    const block_q8_1* __restrict__ X,
+    void* __restrict__ Y,
+    const void* __restrict__ bias,
+    int N,
+    int n_blocks_per_row,
+    int dtype_id,
+    int M
+) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= N) return;
+
+    int tid = threadIdx.x;
+    int blk_lane = tid >> 2;     // 0..7
+    int lane = tid & 3;          // 0..3
+    int qs_off = 2 + lane * 8;
+
+    const uint8_t* row_ptr = W + (size_t)row * (size_t)n_blocks_per_row * 34;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int b = blk_lane; b < n_blocks_per_row; b += 8) {
+        const uint8_t* bp = row_ptr + (size_t)b * 34;
+        float d = fp16_to_f32(*(const uint16_t*)(bp));
+
+        int w0 = (int)load_u32_align2(bp + qs_off);
+        int w1 = (int)load_u32_align2(bp + qs_off + 4);
+
+        const block_q8_1* xb = X + b;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M) {
+                const block_q8_1* xbm = xb + m * n_blocks_per_row;
+                acc[m] += d * xbm->d * (float)dp4a(w1, xbm->qs[lane * 2 + 1], dp4a(w0, xbm->qs[lane * 2], 0));
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < M) {
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                acc[m] += __shfl_down_sync(0xffffffff, acc[m], offset);
+            }
+        }
+    }
+
+    if (tid == 0) {
+        float bval = (bias != nullptr) ? load_scalar(bias, row, dtype_id) : 0.0f;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M) store_scalar(Y, m * N + row, acc[m] + bval, dtype_id);
+        }
     }
 }
 
@@ -561,7 +621,7 @@ def _compile_for_device(device_idx):
             return None
 
         fns = {}
-        for name in ("quantize_q8_1", "gemv_q4_k", "gemv_q5_k", "gemv_q6_k", "gemv_q8_0", "gemv_iq4_xs"):
+        for name in ("quantize_q8_1", "gemv_q4_k", "gemv_q5_k", "gemv_q6_k", "gemv_q8_0", "gemv_q8_0_m8", "gemv_iq4_xs"):
             fn = ctypes.c_void_p()
             if cuda.cuModuleGetFunction(ctypes.byref(fn), mod, name.encode("utf-8")) != 0:
                 _initialized = True
@@ -598,7 +658,12 @@ def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None):
         return None
 
     N, K = oshape
-    if x.numel() != K:
+    if x.shape[-1] != K:
+        return None
+    M = x.numel() // K
+    if M < 1:
+        return None
+    if M > 1 and not (qtype == gguf.GGMLQuantizationType.Q8_0 and M <= 8):
         return None
     kernel_name, block_size, type_size = meta
     if K % block_size != 0:
@@ -610,7 +675,7 @@ def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None):
     if fns is None:
         return None
 
-    x_flat = x.reshape(-1)
+    x_flat = x.reshape(M, K)
     if not x_flat.is_contiguous():
         x_flat = x_flat.contiguous()
     if not qdata.is_contiguous():
@@ -622,12 +687,12 @@ def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None):
             bias = bias.to(dtype=x.dtype).contiguous()
         bias_ptr = bias.data_ptr()
 
-    q8_buf = torch.empty((K // 32) * 40, dtype=torch.uint8, device=x.device)
+    q8_buf = torch.empty(M * (K // 32) * 40, dtype=torch.uint8, device=x.device)
     out = torch.empty((*x.shape[:-1], N), dtype=x.dtype, device=x.device)
 
     stream = torch.cuda.current_stream(x.device).cuda_stream
 
-    # 1. Quantize x -> Q8_1
+    # 1. Quantize x[M, K] -> Q8_1[M, K/32]
     p_x = ctypes.c_uint64(x_flat.data_ptr())
     p_q8 = ctypes.c_uint64(q8_buf.data_ptr())
     p_K = ctypes.c_int(K)
@@ -636,7 +701,7 @@ def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None):
         ctypes.addressof(p_x), ctypes.addressof(p_q8),
         ctypes.addressof(p_K), ctypes.addressof(p_dt),
     )
-    if _cuda.cuLaunchKernel(fns["quantize_q8_1"], K // 32, 1, 1, 32, 1, 1, 0, stream, args1, None) != 0:
+    if _cuda.cuLaunchKernel(fns["quantize_q8_1"], K // 32, M, 1, 32, 1, 1, 0, stream, args1, None) != 0:
         return None
 
     # 2. Launch __dp4a GEMV (1 warp per row, 4 rows per CTA)
@@ -645,14 +710,24 @@ def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None):
     p_bias = ctypes.c_uint64(bias_ptr)
     p_N = ctypes.c_int(N)
     p_nb = ctypes.c_int(K // block_size)
-    args2 = (ctypes.c_void_p * 7)(
-        ctypes.addressof(p_W), ctypes.addressof(p_q8), ctypes.addressof(p_Y),
-        ctypes.addressof(p_bias), ctypes.addressof(p_N), ctypes.addressof(p_nb),
-        ctypes.addressof(p_dt),
-    )
     rows_per_cta = 4
     grid_x = (N + rows_per_cta - 1) // rows_per_cta
-    if _cuda.cuLaunchKernel(fns[kernel_name], grid_x, 1, 1, 32, rows_per_cta, 1, 0, stream, args2, None) != 0:
-        return None
+    if M > 1:
+        p_M = ctypes.c_int(M)
+        args2 = (ctypes.c_void_p * 8)(
+            ctypes.addressof(p_W), ctypes.addressof(p_q8), ctypes.addressof(p_Y),
+            ctypes.addressof(p_bias), ctypes.addressof(p_N), ctypes.addressof(p_nb),
+            ctypes.addressof(p_dt), ctypes.addressof(p_M),
+        )
+        if _cuda.cuLaunchKernel(fns["gemv_q8_0_m8"], grid_x, 1, 1, 32, rows_per_cta, 1, 0, stream, args2, None) != 0:
+            return None
+    else:
+        args2 = (ctypes.c_void_p * 7)(
+            ctypes.addressof(p_W), ctypes.addressof(p_q8), ctypes.addressof(p_Y),
+            ctypes.addressof(p_bias), ctypes.addressof(p_N), ctypes.addressof(p_nb),
+            ctypes.addressof(p_dt),
+        )
+        if _cuda.cuLaunchKernel(fns[kernel_name], grid_x, 1, 1, 32, rows_per_cta, 1, 0, stream, args2, None) != 0:
+            return None
 
     return out

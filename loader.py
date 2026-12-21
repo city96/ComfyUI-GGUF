@@ -453,6 +453,22 @@ def qwen35_corrections(sd, metadata=None):
     num_v_per_k = (num_v_heads // num_k_heads) if need_v_reorder else 1
     qk_dim = 2 * num_k_heads * head_k_dim
 
+    # Remap Qwen3.5 MTP (Multi-Token Prediction) layer at blk.{L}.* -> mtp.*
+    mtp_eh_key = next((k for k in sd if k.endswith(".nextn.eh_proj.weight")), None)
+    if mtp_eh_key is not None:
+        mtp_prefix = mtp_eh_key[:-len("nextn.eh_proj.weight")]
+        nextn_map = {
+            "nextn.eh_proj.weight": "mtp.fc.weight",
+            "nextn.enorm.weight": "mtp.pre_fc_norm_embedding.weight",
+            "nextn.hnorm.weight": "mtp.pre_fc_norm_hidden.weight",
+            "nextn.shared_head_norm.weight": "mtp.norm.weight",
+        }
+        for key in list(sd.keys()):
+            if key.startswith(mtp_prefix):
+                rest = key[len(mtp_prefix):]
+                new_key = nextn_map.get(rest, f"mtp.layers.0.{rest}")
+                sd[new_key] = sd.pop(key)
+
     norm_patterns = (
         "input_layernorm.weight",
         "post_attention_layernorm.weight",
@@ -460,6 +476,9 @@ def qwen35_corrections(sd, metadata=None):
         "self_attn.k_norm.weight",
         "model.language_model.norm.weight",
         "model.norm.weight",
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_hidden.weight",
+        "mtp.norm.weight",
     )
     for key in list(sd.keys()):
         val = sd[key]
