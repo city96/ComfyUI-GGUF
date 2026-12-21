@@ -245,6 +245,13 @@ class UnetLoaderGGUFAdvanced(UnetLoaderGGUF):
         }
     TITLE = "Unet Loader (GGUF/Advanced)"
 
+def _unsupported_gguf_generate(*args, **kwargs):
+    raise NotImplementedError(
+        "ComfyUI-GGUF does not support Text Generate nodes yet. "
+        "Please use a native safetensors text encoder for text generation."
+    )
+
+
 class CLIPLoaderGGUF:
     @classmethod
     def INPUT_TYPES(s):
@@ -291,6 +298,7 @@ class CLIPLoaderGGUF:
             embedding_directory = folder_paths.get_folder_paths("embeddings"),
         )
         clip.patcher = GGUFModelPatcher.clone(clip.patcher)
+        clip.cond_stage_model.generate = _unsupported_gguf_generate
         return clip
 
     def load_clip(self, clip_name, type="stable_diffusion"):
