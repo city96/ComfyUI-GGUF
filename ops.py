@@ -29,6 +29,7 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
             orig_shape: tuple
             tensor_type: object
             use_triton: bool = True
+            transposed: bool = False
 
             def _tensor_fields(self):
                 return []
@@ -44,6 +45,7 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
                 object.__setattr__(self, "orig_shape", src.orig_shape)
                 object.__setattr__(self, "tensor_type", src.tensor_type)
                 object.__setattr__(self, "use_triton", src.use_triton)
+                object.__setattr__(self, "transposed", src.transposed)
 
         @classmethod
         def quantize(cls, tensor, **kwargs):
@@ -53,11 +55,14 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
         def dequantize(cls, qdata, params):
             qtype = params.tensor_type
             dtype = params.orig_dtype
+            raw_shape = (params.orig_shape[1], params.orig_shape[0]) if params.transposed else params.orig_shape
             if qtype in dequantize_functions:
-                out = dequantize(qdata, qtype, params.orig_shape, dtype=None, use_triton=params.use_triton)
-                return out if (dtype is None or out.dtype == dtype) else out.to(dtype)
-            new = gguf.quants.dequantize(qdata.cpu().numpy(), qtype)
-            return torch.from_numpy(new).to(qdata.device, dtype=dtype)
+                out = dequantize(qdata, qtype, raw_shape, dtype=None, use_triton=params.use_triton)
+                out = out if (dtype is None or out.dtype == dtype) else out.to(dtype)
+            else:
+                new = gguf.quants.dequantize(qdata.cpu().numpy(), qtype)
+                out = torch.from_numpy(new).to(qdata.device, dtype=dtype)
+            return out.t() if params.transposed else out
 
         @classmethod
         def get_plain_tensors(cls, qtensor):
@@ -73,16 +78,14 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
         qdata = weight_t._qdata
         qtype = weight_t._params.tensor_type
         oshape = weight_t._params.orig_shape
+        if weight_t._params.transposed:
+            oshape = (oshape[1], oshape[0])
         out = fused_ggml_gemv_cuda(input_t, qdata, qtype, oshape, bias=bias)
         if out is not None:
             return out
         return fused_ggml_gemv_triton(input_t, qdata, qtype, oshape, bias=bias)
 
-    @register_layout_op(torch.ops.aten.linear.default, GGMLLayout)
-    def _ggml_aten_linear(qt, args, kwargs):
-        input_t = args[0]
-        weight_t = args[1]
-        bias_t = args[2] if len(args) > 2 else kwargs.get("bias", None)
+    def _try_ggml_linear(input_t, weight_t, bias_t=None):
         if (
             isinstance(weight_t, QuantizedTensor)
             and weight_t._layout_cls == "GGMLLayout"
@@ -94,6 +97,8 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
             # For huge vocab heads (e.g. MTP verify M=2..8 on 248k lm_head), run
             # per-token fused GEMV to avoid a 2-4 GB dense dequant + VBAR eviction.
             oshape = weight_t._params.orig_shape
+            if weight_t._params.transposed:
+                oshape = (oshape[1], oshape[0])
             if len(oshape) == 2 and oshape[0] >= 65536 and input_t.shape[-1] == oshape[1]:
                 m = input_t.numel() // oshape[1]
                 if 2 <= m <= 8:
@@ -107,7 +112,49 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
                         rows.append(r)
                     if rows is not None:
                         return torch.cat(rows, dim=0).reshape(*input_t.shape[:-1], oshape[0])
+        return None
+
+    @register_layout_op(torch.ops.aten.t.default, GGMLLayout)
+    def _ggml_aten_t(qt, args, kwargs):
+        t = args[0]
+        if isinstance(t, QuantizedTensor) and t._layout_cls == "GGMLLayout" and len(t._params.orig_shape) == 2:
+            old = t._params
+            new_params = dataclasses.replace(
+                old,
+                orig_shape=(old.orig_shape[1], old.orig_shape[0]),
+                transposed=not old.transposed,
+            )
+            return QuantizedTensor(t._qdata, "GGMLLayout", new_params)
+        return QuantizedTensor._dequant_and_fallback(torch.ops.aten.t.default, args, kwargs)
+
+    @register_layout_op(torch.ops.aten.linear.default, GGMLLayout)
+    def _ggml_aten_linear(qt, args, kwargs):
+        input_t = args[0]
+        weight_t = args[1]
+        bias_t = args[2] if len(args) > 2 else kwargs.get("bias", None)
+        if not (isinstance(weight_t, QuantizedTensor) and weight_t._params.transposed):
+            out = _try_ggml_linear(input_t, weight_t, bias_t)
+            if out is not None:
+                return out
         return QuantizedTensor._dequant_and_fallback(torch.ops.aten.linear.default, args, kwargs)
+
+    @register_layout_op(torch.ops.aten.mm.default, GGMLLayout)
+    def _ggml_aten_mm(qt, args, kwargs):
+        a, b = args[0], args[1]
+        if isinstance(b, QuantizedTensor) and b._layout_cls == "GGMLLayout" and b._params.transposed:
+            out = _try_ggml_linear(a, b, None)
+            if out is not None:
+                return out
+        return QuantizedTensor._dequant_and_fallback(torch.ops.aten.mm.default, args, kwargs)
+
+    @register_layout_op(torch.ops.aten.addmm.default, GGMLLayout)
+    def _ggml_aten_addmm(qt, args, kwargs):
+        bias, a, b = args[0], args[1], args[2]
+        if isinstance(b, QuantizedTensor) and b._layout_cls == "GGMLLayout" and b._params.transposed:
+            out = _try_ggml_linear(a, b, bias)
+            if out is not None:
+                return out
+        return QuantizedTensor._dequant_and_fallback(torch.ops.aten.addmm.default, args, kwargs)
 else:
     GGMLLayout = None
     _fused_ggml_gemv = None
@@ -413,11 +460,7 @@ class GGMLOps(comfy.ops.manual_cast):
         def forward_comfy_cast_weights(self, input):
             if (
                 input.shape[-1] == self.in_features
-                and (input.numel() == self.in_features or (
-                    _is_ggml_qt(self.weight)
-                    and self.weight._params.tensor_type == gguf.GGMLQuantizationType.Q8_0
-                    and 2 <= (input.numel() // self.in_features) <= 8
-                ))
+                and 1 <= (input.numel() // self.in_features) <= 8
                 and _is_ggml_qt(self.weight)
                 and self.weight._params.use_triton
             ):
