@@ -9,6 +9,7 @@ import comfy.lora
 import comfy.model_management
 from .dequant import dequantize_tensor, dequantize, dequantize_functions, is_quantized, is_torch_compatible, TRITON_AVAILABLE
 from .triton_dequant import fused_ggml_gemv_triton
+from .cuda_gemv import fused_ggml_gemv_cuda
 
 try:
     import comfy.memory_management
@@ -68,6 +69,15 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
 
     register_layout_class("GGMLLayout", GGMLLayout)
 
+    def _fused_ggml_gemv(input_t, weight_t, bias=None):
+        qdata = weight_t._qdata
+        qtype = weight_t._params.tensor_type
+        oshape = weight_t._params.orig_shape
+        out = fused_ggml_gemv_cuda(input_t, qdata, qtype, oshape, bias=bias)
+        if out is not None:
+            return out
+        return fused_ggml_gemv_triton(input_t, qdata, qtype, oshape, bias=bias)
+
     @register_layout_op(torch.ops.aten.linear.default, GGMLLayout)
     def _ggml_aten_linear(qt, args, kwargs):
         input_t = args[0]
@@ -78,18 +88,13 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
             and weight_t._layout_cls == "GGMLLayout"
             and weight_t._params.use_triton
         ):
-            out = fused_ggml_gemv_triton(
-                input_t,
-                weight_t._qdata,
-                weight_t._params.tensor_type,
-                weight_t._params.orig_shape,
-                bias=bias_t,
-            )
+            out = _fused_ggml_gemv(input_t, weight_t, bias=bias_t)
             if out is not None:
                 return out
         return QuantizedTensor._dequant_and_fallback(torch.ops.aten.linear.default, args, kwargs)
 else:
     GGMLLayout = None
+    _fused_ggml_gemv = None
 
 
 def _is_ggml_qt(tensor):
@@ -258,14 +263,22 @@ class GGMLLayer(torch.nn.Module):
         for k,v in state_dict.items():
             if k[prefix_len:] == "weight":
                 self.weight = torch.nn.Parameter(v, requires_grad=False)
+                if not _is_ggml_qt(v) and not is_quantized(v):
+                    self.weight_comfy_model_dtype = v.dtype
             elif k[prefix_len:] == "bias" and v is not None:
                 self.bias = torch.nn.Parameter(v, requires_grad=False)
+                if not _is_ggml_qt(v) and not is_quantized(v):
+                    self.bias_comfy_model_dtype = v.dtype
             else:
                 unexpected_keys.append(k)
 
         # For Linear layer with missing weight
         if self.weight is None and isinstance(self, torch.nn.Linear):
-            v = torch.zeros(self.in_features, self.out_features)
+            if can_use_dynamic_vram():
+                v = torch.empty((self.out_features, self.in_features), dtype=torch.float16, device="meta")
+                self.weight_comfy_model_dtype = torch.float16
+            else:
+                v = torch.zeros((self.out_features, self.in_features), dtype=torch.float16)
             self.weight = torch.nn.Parameter(v, requires_grad=False)
             missing_keys.append(prefix+"weight")
 
@@ -391,13 +404,7 @@ class GGMLOps(comfy.ops.manual_cast):
                     self, input, dtype=self.weight.dtype, bias_dtype=input.dtype, offloadable=True
                 ) as (weight, bias):
                     if _is_ggml_qt(weight):
-                        out = fused_ggml_gemv_triton(
-                            input,
-                            weight._qdata,
-                            weight._params.tensor_type,
-                            weight._params.orig_shape,
-                            bias=bias,
-                        )
+                        out = _fused_ggml_gemv(input, weight, bias=bias)
                         if out is not None:
                             return out
                         weight = weight.to(dtype=input.dtype).dequantize()
@@ -439,6 +446,11 @@ class GGMLOps(comfy.ops.manual_cast):
             if self.keep_on_cpu():
                 return self
             return super()._apply(fn, recurse=recurse)
+
+        def host_rows(self, input, out_dtype=None):
+            if _is_ggml_qt(self.weight):
+                return self.forward_comfy_cast_weights(input, out_dtype=out_dtype)
+            return super().host_rows(input, out_dtype=out_dtype)
 
         def forward_comfy_cast_weights(self, input, out_dtype=None):
             if (

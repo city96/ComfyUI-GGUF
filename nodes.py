@@ -9,11 +9,12 @@ import comfy.sd
 import comfy.lora
 import comfy.float
 import comfy.utils
+import comfy.ops
 import comfy.model_patcher
 import comfy.model_management
 import folder_paths
 
-from .ops import GGMLOps, GGMLTensor, move_patch_to_device, can_use_dynamic_vram, convert_sd_for_dynamic_vram, resolve_use_triton, get_ggml_ops
+from .ops import GGMLOps, GGMLTensor, move_patch_to_device, can_use_dynamic_vram, convert_sd_for_dynamic_vram, resolve_use_triton, get_ggml_ops, _is_ggml_qt, _fused_ggml_gemv
 from .loader import gguf_sd_loader, gguf_clip_loader
 from .dequant import is_quantized, is_torch_compatible
 
@@ -254,6 +255,67 @@ def _unsupported_gguf_generate(*args, **kwargs):
     )
 
 
+def _patch_missing_mmproj_guard(cond_stage_model, clip_data):
+    """Raise a clear error if an image input is passed to a VLM text encoder
+    loaded without mmproj vision weights, instead of silently encoding zeros."""
+    has_visual = any(
+        any(k.startswith("visual.") or ".visual." in k for k in sd.keys())
+        for sd in clip_data
+    )
+    if has_visual:
+        return
+    for m in cond_stage_model.modules():
+        if not (hasattr(m, "preprocess_embed") and hasattr(m, "visual")):
+            continue
+        orig_preprocess = m.preprocess_embed
+
+        def _make_guard(fallback_fn):
+            def _guarded_preprocess(embed, device):
+                if isinstance(embed, dict) and embed.get("type") == "image":
+                    raise RuntimeError(
+                        "ComfyUI-GGUF: Image input was provided, but no mmproj vision encoder is loaded. "
+                        "Select an mmproj GGUF file (or set mmproj='auto' with a matching mmproj file) in CLIPLoader (GGUF)."
+                    )
+                return fallback_fn(embed, device)
+            return _guarded_preprocess
+
+        m.preprocess_embed = _make_guard(orig_preprocess)
+
+
+def _patch_gguf_logits(cond_stage_model):
+    """Route BaseGenerate.logits() through fused M=1 GEMV when lm_head /
+    embed_tokens is a quantized GGMLLayout weight, avoiding a 1.5-3.1 GB FP32
+    dequant allocation and VBAR eviction on every generated token."""
+    for m in cond_stage_model.modules():
+        if not (hasattr(m, "logits") and hasattr(m, "model")):
+            continue
+        inner = m.model
+        if not (hasattr(inner, "lm_head") or hasattr(inner, "embed_tokens")):
+            continue
+        orig_logits = m.logits
+
+        def _make_fast_logits(inner_model, fallback_fn):
+            def _fast_logits(x):
+                inp = x[:, -1:]
+                mod = inner_model.lm_head if hasattr(inner_model, "lm_head") else inner_model.embed_tokens
+                if (
+                    getattr(mod, "comfy_cast_weights", False)
+                    and _is_ggml_qt(mod.weight)
+                    and mod.weight._params.use_triton
+                ):
+                    with comfy.ops.CastBiasWeightContext(mod, inp, dtype=mod.weight.dtype, offloadable=True) as (w, _b):
+                        if _is_ggml_qt(w):
+                            out = _fused_ggml_gemv(inp, w)
+                            if out is not None:
+                                return out
+                            w = w.to(dtype=inp.dtype).dequantize()
+                        return torch.nn.functional.linear(inp, w, None)
+                return fallback_fn(x)
+            return _fast_logits
+
+        m.logits = _make_fast_logits(inner, orig_logits)
+
+
 def _enable_llama_cuda_graphs(cond_stage_model):
     """Enable ComfyUI's built-in FixedKV + CUDA graph capture on Llama2_-based
     text encoders (e.g. Qwen3-4B) that have init_decode_buffers() but default
@@ -333,9 +395,11 @@ class CLIPLoaderGGUF:
         )
         if can_use_dynamic_vram() and getattr(clip.patcher, "is_dynamic", lambda: False)():
             _enable_llama_cuda_graphs(clip.cond_stage_model)
+            _patch_gguf_logits(clip.cond_stage_model)
         else:
             clip.patcher = GGUFModelPatcher.clone(clip.patcher)
             clip.cond_stage_model.generate = _unsupported_gguf_generate
+        _patch_missing_mmproj_guard(clip.cond_stage_model, clip_data)
         return clip
 
     def load_clip(self, clip_name, type="stable_diffusion", mmproj="auto", dequant_backend="auto"):
