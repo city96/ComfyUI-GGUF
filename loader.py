@@ -844,9 +844,13 @@ def is_mmproj_filename(fname):
 
 
 def list_mmproj_sidecars(path):
-    """Return the mmproj candidate file names next to ``path``, sorted."""
+    """Return the mmproj candidate file names next to ``path``.
+
+    Preserves ``os.listdir`` order so Auto selection matches the historical
+    first-match behavior. The node dropdown sorts independently.
+    """
     root = os.path.dirname(path)
-    return sorted(fname for fname in os.listdir(root) if is_mmproj_filename(fname))
+    return [fname for fname in os.listdir(root) if is_mmproj_filename(fname)]
 
 
 def resolve_mmproj_sidecar(text_encoder_path, selection=MMPROJ_SELECTION_AUTO):

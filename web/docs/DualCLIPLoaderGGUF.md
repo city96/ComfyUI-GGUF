@@ -25,11 +25,18 @@ When **Auto** finds more than one match for an encoder, the loader logs the
 ambiguity and uses the first one; choose a file explicitly to remove the
 guesswork.
 
+**Exception:** For hyphenated Qwen3-VL encoders (e.g. `Qwen3-VL-...`) with no
+direct filename match, Auto falls back to matching unhyphenated `Qwen3VL-...`
+projector names. If multiple alias matches exist, Auto raises an error instead
+of picking one — select a projector explicitly in that case.
+
 ## Outputs
 
 - **CLIP**: The combined text encoders.
 - **model_name**: Both selected file names, comma-separated, as a `STRING`.
-- **mmproj_name**: The vision projector that was loaded, as a `STRING`. Empty when none was used.
+- **mmproj_name**: The vision projector(s) that were loaded, as a `STRING`.
+  When both encoders load projectors, their names are joined with `, `.
+  Empty when none was used.
 
 ## Usage
 

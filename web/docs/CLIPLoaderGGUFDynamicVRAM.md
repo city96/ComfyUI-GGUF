@@ -14,3 +14,5 @@ Use this node when DynamicVRAM is enabled and the text encoder benefits from dem
 
 - **CLIP**: The loaded text encoder.
 - **model_name**: The selected file name, as a `STRING`.
+- **mmproj_name**: The vision projector that was loaded, as a `STRING`.
+  Empty when none was used.

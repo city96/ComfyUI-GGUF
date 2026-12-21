@@ -22,6 +22,11 @@ When **Auto** finds more than one match, the loader logs the ambiguity and uses
 the first one; choose a file explicitly to remove the guesswork. The log always
 names the projector that was used.
 
+**Exception:** For hyphenated Qwen3-VL encoders (e.g. `Qwen3-VL-...`) with no
+direct filename match, Auto falls back to matching unhyphenated `Qwen3VL-...`
+projector names. If multiple alias matches exist, Auto raises an error instead
+of picking one — select a projector explicitly in that case.
+
 ## Outputs
 
 - **CLIP**: The loaded text encoder.

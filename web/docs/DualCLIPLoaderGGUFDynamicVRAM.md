@@ -14,3 +14,6 @@ Use this node when DynamicVRAM is enabled and your workflow requires two CLIP/te
 
 - **CLIP**: The combined text encoders.
 - **model_name**: Both selected file names, comma-separated, as a `STRING`.
+- **mmproj_name**: The vision projector(s) that were loaded, as a `STRING`.
+  When both encoders load projectors, their names are joined with `, `.
+  Empty when none was used.
