@@ -1,8 +1,8 @@
-"""Optional NVRTC-compiled CUDA C++ __dp4a fused GEMV kernels for GGUF M=1 decode.
+"""Optional NVRTC-compiled CUDA C++ __dp4a fused GEMV kernels for GGUF M=1..8 decode.
 
 Uses PyTorch's bundled NVRTC shared library and the system CUDA driver (nvcuda.dll /
 libcuda.so.1) directly via ctypes — zero nvcc, zero MSVC/gcc, zero extra dependencies.
-Compiles native CUBIN for the active GPU in ~100 ms on first use and launches onto
+Compiles native CUBIN for the active GPU in ~60 ms on first use and launches onto
 torch.cuda.current_stream() (100% compatible with torch.cuda.CUDAGraph).
 """
 
@@ -77,25 +77,39 @@ __device__ __forceinline__ void store_scalar(void* ptr, int idx, float val, int 
     }
 }
 
-// 40-byte Q8_1 block: 32 int8 values + float d + float s (= d * sum(qs))
-struct block_q8_1 {
+// 40-byte Q8_1 block (8-byte aligned for int2/float2 loads): d, s (= d*sum(qs)), qs[8]
+struct __align__(8) block_q8_1 {
     float d;
     float s;
     int32_t qs[8];
 };
 
-// Quantize input matrix x[M, K] (dtype_id: 0=f32, 1=f16, 2=bf16) -> block_q8_1[M, K/32]
+// Quantize input matrix x[M, K] -> chunked [n_chunks, K/32, BM] block_q8_1 layout.
+// grid = (K/32, n_chunks * BM, 1), block = (32, 1, 1).
+// Slots with m_idx >= M are zero-filled so GEMV inner loops need no M-bounds branches.
 extern "C" __global__ void quantize_q8_1(
     const void* __restrict__ x,
     block_q8_1* __restrict__ y,
     int K,
-    int dtype_id
+    int dtype_id,
+    int M,
+    int BM
 ) {
     int blk = blockIdx.x;
     int m_idx = blockIdx.y;
     int tid = threadIdx.x; // 0..31
+    int n_q8 = gridDim.x;
+    int chunk = m_idx / BM;
+    int local_m = m_idx - chunk * BM;
+    int y_blk = chunk * (n_q8 * BM) + blk * BM + local_m;
+
+    if (m_idx >= M) {
+        if (tid < 8) y[y_blk].qs[tid] = 0;
+        if (tid == 0) { y[y_blk].d = 0.0f; y[y_blk].s = 0.0f; }
+        return;
+    }
+
     int idx = blk * 32 + tid;
-    int y_blk = m_idx * gridDim.x + blk;
     float v = (idx < K) ? load_scalar(x, m_idx * K + idx, dtype_id) : 0.0f;
 
     float amax = fabsf(v);
@@ -132,14 +146,16 @@ extern "C" __global__ void quantize_q8_1(
 }
 
 // Q4_K GEMV (144 bytes / 256 elems), 1 warp per row, 4 rows per CTA
-extern "C" __global__ void gemv_q4_k(
+template<int BM>
+__device__ __forceinline__ void gemv_q4_k_impl(
     const uint8_t* __restrict__ W,
-    const block_q8_1* __restrict__ X,
+    const block_q8_1* __restrict__ Xt,
     void* __restrict__ Y,
     const void* __restrict__ bias,
     int N,
     int n_blocks_per_row,
-    int dtype_id
+    int dtype_id,
+    int M
 ) {
     int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
@@ -152,7 +168,9 @@ extern "C" __global__ void gemv_q4_k(
     int qs_off = 16 + qs_group * 32 + lane * 8;
 
     const uint8_t* row_ptr = W + (size_t)row * (size_t)n_blocks_per_row * 144;
-    float acc = 0.0f;
+    float acc[BM];
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
 
     for (int b = 0; b < n_blocks_per_row; ++b) {
         const uint8_t* bp = row_ptr + (size_t)b * 144;
@@ -160,50 +178,56 @@ extern "C" __global__ void gemv_q4_k(
         float dmin = fp16_to_f32(*(const uint16_t*)(bp + 2));
 
         const uint8_t* sc_ptr = bp + 4;
-        uint8_t sc, m;
+        uint8_t sc, mv;
         if (sub < 4) {
             sc = sc_ptr[sub] & 63;
-            m  = sc_ptr[sub + 4] & 63;
+            mv = sc_ptr[sub + 4] & 63;
         } else {
             sc = (sc_ptr[sub + 4] & 0x0F) | ((sc_ptr[sub - 4] >> 6) << 4);
-            m  = (sc_ptr[sub + 4] >> 4)   | ((sc_ptr[sub]     >> 6) << 4);
+            mv = (sc_ptr[sub + 4] >> 4)   | ((sc_ptr[sub]     >> 6) << 4);
         }
+        float d_sc = d * (float)sc;
+        float dmin_m = (lane == 0) ? (dmin * (float)mv) : 0.0f;
 
-        uint32_t q0 = *(const uint32_t*)(bp + qs_off);
-        uint32_t q1 = *(const uint32_t*)(bp + qs_off + 4);
-        int w0 = (int)((q0 >> shift) & 0x0F0F0F0Fu);
-        int w1 = (int)((q1 >> shift) & 0x0F0F0F0Fu);
+        uint2 q01 = *(const uint2*)(bp + qs_off);
+        int w0 = (int)((q01.x >> shift) & 0x0F0F0F0Fu);
+        int w1 = (int)((q01.y >> shift) & 0x0F0F0F0Fu);
 
-        const block_q8_1* xb = X + b * 8 + sub;
-        int dot = dp4a(w0, xb->qs[lane * 2], 0);
-        dot = dp4a(w1, xb->qs[lane * 2 + 1], dot);
-
-        acc += d * (float)sc * xb->d * (float)dot;
-        if (lane == 0) {
-            acc -= dmin * (float)m * xb->s;
+        const block_q8_1* xb0 = Xt + (b * 8 + sub) * BM;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            int2 xv = *(const int2*)(&xb0[m].qs[lane * 2]);
+            float2 ds = *(const float2*)(&xb0[m].d);
+            int dot = dp4a(w1, xv.y, dp4a(w0, xv.x, 0));
+            acc[m] += d_sc * ds.x * (float)dot - dmin_m * ds.y;
         }
     }
 
+    float bval = (tid == 0 && bias != nullptr) ? load_scalar(bias, row, dtype_id) : 0.0f;
     #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        acc += __shfl_down_sync(0xffffffff, acc, offset);
-    }
-
-    if (tid == 0) {
-        if (bias != nullptr) acc += load_scalar(bias, row, dtype_id);
-        store_scalar(Y, row, acc, dtype_id);
+    for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+            float v = acc[m];
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                v += __shfl_down_sync(0xffffffff, v, offset);
+            }
+            if (tid == 0) store_scalar(Y, m * N + row, v + bval, dtype_id);
+        }
     }
 }
 
 // Q5_K GEMV (176 bytes / 256 elems), 1 warp per row, 4 rows per CTA
-extern "C" __global__ void gemv_q5_k(
+template<int BM>
+__device__ __forceinline__ void gemv_q5_k_impl(
     const uint8_t* __restrict__ W,
-    const block_q8_1* __restrict__ X,
+    const block_q8_1* __restrict__ Xt,
     void* __restrict__ Y,
     const void* __restrict__ bias,
     int N,
     int n_blocks_per_row,
-    int dtype_id
+    int dtype_id,
+    int M
 ) {
     int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
@@ -217,7 +241,9 @@ extern "C" __global__ void gemv_q5_k(
     int qs_off = 48 + qs_group * 32 + lane * 8;
 
     const uint8_t* row_ptr = W + (size_t)row * (size_t)n_blocks_per_row * 176;
-    float acc = 0.0f;
+    float acc[BM];
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
 
     for (int b = 0; b < n_blocks_per_row; ++b) {
         const uint8_t* bp = row_ptr + (size_t)b * 176;
@@ -225,52 +251,57 @@ extern "C" __global__ void gemv_q5_k(
         float dmin = fp16_to_f32(*(const uint16_t*)(bp + 2));
 
         const uint8_t* sc_ptr = bp + 4;
-        uint8_t sc, m;
+        uint8_t sc, mv;
         if (sub < 4) {
             sc = sc_ptr[sub] & 63;
-            m  = sc_ptr[sub + 4] & 63;
+            mv = sc_ptr[sub + 4] & 63;
         } else {
             sc = (sc_ptr[sub + 4] & 0x0F) | ((sc_ptr[sub - 4] >> 6) << 4);
-            m  = (sc_ptr[sub + 4] >> 4)   | ((sc_ptr[sub]     >> 6) << 4);
+            mv = (sc_ptr[sub + 4] >> 4)   | ((sc_ptr[sub]     >> 6) << 4);
         }
+        float d_sc = d * (float)sc;
+        float dmin_m = (lane == 0) ? (dmin * (float)mv) : 0.0f;
 
-        uint32_t q0 = *(const uint32_t*)(bp + qs_off);
-        uint32_t q1 = *(const uint32_t*)(bp + qs_off + 4);
-        uint32_t h0 = *(const uint32_t*)(bp + qh_off);
-        uint32_t h1 = *(const uint32_t*)(bp + qh_off + 4);
-        int w0 = (int)(((q0 >> shift) & 0x0F0F0F0Fu) | (((h0 >> sub) & 0x01010101u) << 4));
-        int w1 = (int)(((q1 >> shift) & 0x0F0F0F0Fu) | (((h1 >> sub) & 0x01010101u) << 4));
+        uint2 q01 = *(const uint2*)(bp + qs_off);
+        uint2 h01 = *(const uint2*)(bp + qh_off);
+        int w0 = (int)(((q01.x >> shift) & 0x0F0F0F0Fu) | (((h01.x >> sub) & 0x01010101u) << 4));
+        int w1 = (int)(((q01.y >> shift) & 0x0F0F0F0Fu) | (((h01.y >> sub) & 0x01010101u) << 4));
 
-        const block_q8_1* xb = X + b * 8 + sub;
-        int dot = dp4a(w0, xb->qs[lane * 2], 0);
-        dot = dp4a(w1, xb->qs[lane * 2 + 1], dot);
-
-        acc += d * (float)sc * xb->d * (float)dot;
-        if (lane == 0) {
-            acc -= dmin * (float)m * xb->s;
+        const block_q8_1* xb0 = Xt + (b * 8 + sub) * BM;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            int2 xv = *(const int2*)(&xb0[m].qs[lane * 2]);
+            float2 ds = *(const float2*)(&xb0[m].d);
+            int dot = dp4a(w1, xv.y, dp4a(w0, xv.x, 0));
+            acc[m] += d_sc * ds.x * (float)dot - dmin_m * ds.y;
         }
     }
 
+    float bval = (tid == 0 && bias != nullptr) ? load_scalar(bias, row, dtype_id) : 0.0f;
     #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        acc += __shfl_down_sync(0xffffffff, acc, offset);
-    }
-
-    if (tid == 0) {
-        if (bias != nullptr) acc += load_scalar(bias, row, dtype_id);
-        store_scalar(Y, row, acc, dtype_id);
+    for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+            float v = acc[m];
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                v += __shfl_down_sync(0xffffffff, v, offset);
+            }
+            if (tid == 0) store_scalar(Y, m * N + row, v + bval, dtype_id);
+        }
     }
 }
 
 // Q6_K GEMV (210 bytes / 256 elems), 1 warp per row, 4 rows per CTA
-extern "C" __global__ void gemv_q6_k(
+template<int BM>
+__device__ __forceinline__ void gemv_q6_k_impl(
     const uint8_t* __restrict__ W,
-    const block_q8_1* __restrict__ X,
+    const block_q8_1* __restrict__ Xt,
     void* __restrict__ Y,
     const void* __restrict__ bias,
     int N,
     int n_blocks_per_row,
-    int dtype_id
+    int dtype_id,
+    int M
 ) {
     int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
@@ -287,48 +318,53 @@ extern "C" __global__ void gemv_q6_k(
     int sc_off = 192 + sub * 2 + (lane >> 1);
 
     const uint8_t* row_ptr = W + (size_t)row * (size_t)n_blocks_per_row * 210;
-    float acc = 0.0f;
+    float acc[BM];
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
 
     for (int b = 0; b < n_blocks_per_row; ++b) {
         const uint8_t* bp = row_ptr + (size_t)b * 210;
-        float d = fp16_to_f32(*(const uint16_t*)(bp + 208));
-        int8_t sc = (int8_t)bp[sc_off];
+        float d_sc = fp16_to_f32(*(const uint16_t*)(bp + 208)) * (float)((int8_t)bp[sc_off]);
 
         uint32_t ql0 = load_u32_align2(bp + ql_off);
         uint32_t ql1 = load_u32_align2(bp + ql_off + 4);
         uint32_t qh0 = load_u32_align2(bp + qh_off);
         uint32_t qh1 = load_u32_align2(bp + qh_off + 4);
 
-        int w0 = (int)(((ql0 >> ql_shift) & 0x0F0F0F0Fu) | (((qh0 >> qh_shift) & 0x03030303u) << 4));
-        int w1 = (int)(((ql1 >> ql_shift) & 0x0F0F0F0Fu) | (((qh1 >> qh_shift) & 0x03030303u) << 4));
+        uint32_t wu0 = ((ql0 >> ql_shift) & 0x0F0F0F0Fu) | (((qh0 >> qh_shift) & 0x03030303u) << 4);
+        uint32_t wu1 = ((ql1 >> ql_shift) & 0x0F0F0F0Fu) | (((qh1 >> qh_shift) & 0x03030303u) << 4);
+        // Convert unsigned [0..63] to signed int8 [-32..31] in-place (avoids separate sum_x dp4a)
+        int w0 = (int)((wu0 & 0x1F1F1F1Fu) | (((~wu0) & 0x20202020u) * 7u));
+        int w1 = (int)((wu1 & 0x1F1F1F1Fu) | (((~wu1) & 0x20202020u) * 7u));
 
-        const block_q8_1* xb = X + b * 8 + sub;
-        int x0 = xb->qs[lane * 2];
-        int x1 = xb->qs[lane * 2 + 1];
-
-        int dot = dp4a(w0, x0, 0);
-        dot = dp4a(w1, x1, dot);
-        int sum_x = dp4a(0x01010101, x0, 0);
-        sum_x = dp4a(0x01010101, x1, sum_x);
-
-        acc += d * (float)sc * xb->d * (float)(dot - 32 * sum_x);
+        const block_q8_1* xb0 = Xt + (b * 8 + sub) * BM;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            int2 xv = *(const int2*)(&xb0[m].qs[lane * 2]);
+            int dot = dp4a(w1, xv.y, dp4a(w0, xv.x, 0));
+            acc[m] += d_sc * xb0[m].d * (float)dot;
+        }
     }
 
+    float bval = (tid == 0 && bias != nullptr) ? load_scalar(bias, row, dtype_id) : 0.0f;
     #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        acc += __shfl_down_sync(0xffffffff, acc, offset);
-    }
-
-    if (tid == 0) {
-        if (bias != nullptr) acc += load_scalar(bias, row, dtype_id);
-        store_scalar(Y, row, acc, dtype_id);
+    for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+            float v = acc[m];
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                v += __shfl_down_sync(0xffffffff, v, offset);
+            }
+            if (tid == 0) store_scalar(Y, m * N + row, v + bval, dtype_id);
+        }
     }
 }
 
-// Q8_0 single-pass batched GEMV for M=1..8 (34 bytes / 32 elems), 1 warp per row, 4 rows per CTA
-extern "C" __global__ void gemv_q8_0_m8(
+// Q8_0 GEMV (34 bytes / 32 elems), 1 warp per row, 4 rows per CTA
+template<int BM>
+__device__ __forceinline__ void gemv_q8_0_impl(
     const uint8_t* __restrict__ W,
-    const block_q8_1* __restrict__ X,
+    const block_q8_1* __restrict__ Xt,
     void* __restrict__ Y,
     const void* __restrict__ bias,
     int N,
@@ -340,69 +376,14 @@ extern "C" __global__ void gemv_q8_0_m8(
     if (row >= N) return;
 
     int tid = threadIdx.x;
-    int blk_lane = tid >> 2;     // 0..7
-    int lane = tid & 3;          // 0..3
-    int qs_off = 2 + lane * 8;
-
-    const uint8_t* row_ptr = W + (size_t)row * (size_t)n_blocks_per_row * 34;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-    for (int b = blk_lane; b < n_blocks_per_row; b += 8) {
-        const uint8_t* bp = row_ptr + (size_t)b * 34;
-        float d = fp16_to_f32(*(const uint16_t*)(bp));
-
-        int w0 = (int)load_u32_align2(bp + qs_off);
-        int w1 = (int)load_u32_align2(bp + qs_off + 4);
-
-        const block_q8_1* xb = X + b;
-        #pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            if (m < M) {
-                const block_q8_1* xbm = xb + m * n_blocks_per_row;
-                acc[m] += d * xbm->d * (float)dp4a(w1, xbm->qs[lane * 2 + 1], dp4a(w0, xbm->qs[lane * 2], 0));
-            }
-        }
-    }
-
-    #pragma unroll
-    for (int m = 0; m < 8; ++m) {
-        if (m < M) {
-            #pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                acc[m] += __shfl_down_sync(0xffffffff, acc[m], offset);
-            }
-        }
-    }
-
-    if (tid == 0) {
-        float bval = (bias != nullptr) ? load_scalar(bias, row, dtype_id) : 0.0f;
-        #pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            if (m < M) store_scalar(Y, m * N + row, acc[m] + bval, dtype_id);
-        }
-    }
-}
-
-// Q8_0 GEMV (34 bytes / 32 elems), 1 warp per row, 4 rows per CTA
-extern "C" __global__ void gemv_q8_0(
-    const uint8_t* __restrict__ W,
-    const block_q8_1* __restrict__ X,
-    void* __restrict__ Y,
-    const void* __restrict__ bias,
-    int N,
-    int n_blocks_per_row,
-    int dtype_id
-) {
-    int row = blockIdx.x * blockDim.y + threadIdx.y;
-    if (row >= N) return;
-
-    int tid = threadIdx.x;
     int blk_lane = tid >> 2;     // 0..7 (8 blocks processed in parallel per warp)
     int lane = tid & 3;          // 0..3 (8 elements per thread)
     int qs_off = 2 + lane * 8;
 
     const uint8_t* row_ptr = W + (size_t)row * (size_t)n_blocks_per_row * 34;
-    float acc = 0.0f;
+    float acc[BM];
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
 
     for (int b = blk_lane; b < n_blocks_per_row; b += 8) {
         const uint8_t* bp = row_ptr + (size_t)b * 34;
@@ -411,33 +392,40 @@ extern "C" __global__ void gemv_q8_0(
         int w0 = (int)load_u32_align2(bp + qs_off);
         int w1 = (int)load_u32_align2(bp + qs_off + 4);
 
-        const block_q8_1* xb = X + b;
-        int dot = dp4a(w0, xb->qs[lane * 2], 0);
-        dot = dp4a(w1, xb->qs[lane * 2 + 1], dot);
-
-        acc += d * xb->d * (float)dot;
+        const block_q8_1* xb0 = Xt + b * BM;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            int2 xv = *(const int2*)(&xb0[m].qs[lane * 2]);
+            int dot = dp4a(w1, xv.y, dp4a(w0, xv.x, 0));
+            acc[m] += d * xb0[m].d * (float)dot;
+        }
     }
 
+    float bval = (tid == 0 && bias != nullptr) ? load_scalar(bias, row, dtype_id) : 0.0f;
     #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        acc += __shfl_down_sync(0xffffffff, acc, offset);
-    }
-
-    if (tid == 0) {
-        if (bias != nullptr) acc += load_scalar(bias, row, dtype_id);
-        store_scalar(Y, row, acc, dtype_id);
+    for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+            float v = acc[m];
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                v += __shfl_down_sync(0xffffffff, v, offset);
+            }
+            if (tid == 0) store_scalar(Y, m * N + row, v + bval, dtype_id);
+        }
     }
 }
 
 // IQ4_XS GEMV (136 bytes / 256 elems), 1 warp per row, 4 rows per CTA
-extern "C" __global__ void gemv_iq4_xs(
+template<int BM>
+__device__ __forceinline__ void gemv_iq4_xs_impl(
     const uint8_t* __restrict__ W,
-    const block_q8_1* __restrict__ X,
+    const block_q8_1* __restrict__ Xt,
     void* __restrict__ Y,
     const void* __restrict__ bias,
     int N,
     int n_blocks_per_row,
-    int dtype_id
+    int dtype_id,
+    int M
 ) {
     __shared__ uint8_t s_lut[16];
     if (threadIdx.y == 0 && threadIdx.x < 16) {
@@ -455,7 +443,9 @@ extern "C" __global__ void gemv_iq4_xs(
     int qs_off = 8 + sub * 16 + (lane & 1) * 8;
 
     const uint8_t* row_ptr = W + (size_t)row * (size_t)n_blocks_per_row * 136;
-    float acc = 0.0f;
+    float acc[BM];
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
 
     for (int b = 0; b < n_blocks_per_row; ++b) {
         const uint8_t* bp = row_ptr + (size_t)b * 136;
@@ -463,37 +453,62 @@ extern "C" __global__ void gemv_iq4_xs(
         uint16_t scales_h = *(const uint16_t*)(bp + 2);
         uint8_t sc_l = (bp[4 + (sub >> 1)] >> ((sub & 1) << 2)) & 0x0F;
         uint8_t sc_h = (scales_h >> (2 * sub)) & 0x03;
-        int sc = (int)(sc_l | (sc_h << 4)) - 32;
+        float d_sc = d * (float)((int)(sc_l | (sc_h << 4)) - 32);
 
-        uint32_t q0 = (*(const uint32_t*)(bp + qs_off)) >> shift;
-        uint32_t q1 = (*(const uint32_t*)(bp + qs_off + 4)) >> shift;
+        uint2 q01 = *(const uint2*)(bp + qs_off);
+        uint32_t q0 = q01.x >> shift;
+        uint32_t q1 = q01.y >> shift;
 
-        uint32_t w0 = ((uint32_t)s_lut[q0 & 0x0F])
-                    | ((uint32_t)s_lut[(q0 >> 8) & 0x0F] << 8)
-                    | ((uint32_t)s_lut[(q0 >> 16) & 0x0F] << 16)
-                    | ((uint32_t)s_lut[(q0 >> 24) & 0x0F] << 24);
-        uint32_t w1 = ((uint32_t)s_lut[q1 & 0x0F])
-                    | ((uint32_t)s_lut[(q1 >> 8) & 0x0F] << 8)
-                    | ((uint32_t)s_lut[(q1 >> 16) & 0x0F] << 16)
-                    | ((uint32_t)s_lut[(q1 >> 24) & 0x0F] << 24);
+        int w0 = (int)(((uint32_t)s_lut[q0 & 0x0F])
+                     | ((uint32_t)s_lut[(q0 >> 8) & 0x0F] << 8)
+                     | ((uint32_t)s_lut[(q0 >> 16) & 0x0F] << 16)
+                     | ((uint32_t)s_lut[(q0 >> 24) & 0x0F] << 24));
+        int w1 = (int)(((uint32_t)s_lut[q1 & 0x0F])
+                     | ((uint32_t)s_lut[(q1 >> 8) & 0x0F] << 8)
+                     | ((uint32_t)s_lut[(q1 >> 16) & 0x0F] << 16)
+                     | ((uint32_t)s_lut[(q1 >> 24) & 0x0F] << 24));
 
-        const block_q8_1* xb = X + b * 8 + sub;
-        int dot = dp4a((int)w0, xb->qs[lane * 2], 0);
-        dot = dp4a((int)w1, xb->qs[lane * 2 + 1], dot);
-
-        acc += d * (float)sc * xb->d * (float)dot;
+        const block_q8_1* xb0 = Xt + (b * 8 + sub) * BM;
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            int2 xv = *(const int2*)(&xb0[m].qs[lane * 2]);
+            int dot = dp4a(w1, xv.y, dp4a(w0, xv.x, 0));
+            acc[m] += d_sc * xb0[m].d * (float)dot;
+        }
     }
 
+    float bval = (tid == 0 && bias != nullptr) ? load_scalar(bias, row, dtype_id) : 0.0f;
     #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        acc += __shfl_down_sync(0xffffffff, acc, offset);
-    }
-
-    if (tid == 0) {
-        if (bias != nullptr) acc += load_scalar(bias, row, dtype_id);
-        store_scalar(Y, row, acc, dtype_id);
+    for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+            float v = acc[m];
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                v += __shfl_down_sync(0xffffffff, v, offset);
+            }
+            if (tid == 0) store_scalar(Y, m * N + row, v + bval, dtype_id);
+        }
     }
 }
+
+#define DEFINE_GEMV(NAME, IMPL, BM) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ W, const block_q8_1* __restrict__ Xt, \
+    void* __restrict__ Y, const void* __restrict__ bias, \
+    int N, int nb, int dt, int M \
+) { IMPL<BM>(W, Xt, Y, bias, N, nb, dt, M); }
+
+DEFINE_GEMV(gemv_q4_k,      gemv_q4_k_impl,   1)
+DEFINE_GEMV(gemv_q4_k_m4,   gemv_q4_k_impl,   4)
+DEFINE_GEMV(gemv_q5_k,      gemv_q5_k_impl,   1)
+DEFINE_GEMV(gemv_q5_k_m4,   gemv_q5_k_impl,   4)
+DEFINE_GEMV(gemv_q6_k,      gemv_q6_k_impl,   1)
+DEFINE_GEMV(gemv_q6_k_m4,   gemv_q6_k_impl,   4)
+DEFINE_GEMV(gemv_q8_0,      gemv_q8_0_impl,   1)
+DEFINE_GEMV(gemv_q8_0_m4,   gemv_q8_0_impl,   4)
+DEFINE_GEMV(gemv_q8_0_m8,   gemv_q8_0_impl,   8)
+DEFINE_GEMV(gemv_iq4_xs,    gemv_iq4_xs_impl, 1)
+DEFINE_GEMV(gemv_iq4_xs_m4, gemv_iq4_xs_impl, 4)
 """
 
 _DTYPE_TO_ID = {
@@ -502,12 +517,13 @@ _DTYPE_TO_ID = {
     torch.bfloat16: 2,
 }
 
+# (m1_name, m4_name, m8_name_or_None, block_size, type_size)
 _QTYPE_META = {
-    gguf.GGMLQuantizationType.Q4_K: ("gemv_q4_k", 256, 144),
-    gguf.GGMLQuantizationType.Q5_K: ("gemv_q5_k", 256, 176),
-    gguf.GGMLQuantizationType.Q6_K: ("gemv_q6_k", 256, 210),
-    gguf.GGMLQuantizationType.Q8_0: ("gemv_q8_0", 32, 34),
-    gguf.GGMLQuantizationType.IQ4_XS: ("gemv_iq4_xs", 256, 136),
+    gguf.GGMLQuantizationType.Q4_K: ("gemv_q4_k", "gemv_q4_k_m4", None, 256, 144),
+    gguf.GGMLQuantizationType.Q5_K: ("gemv_q5_k", "gemv_q5_k_m4", None, 256, 176),
+    gguf.GGMLQuantizationType.Q6_K: ("gemv_q6_k", "gemv_q6_k_m4", None, 256, 210),
+    gguf.GGMLQuantizationType.Q8_0: ("gemv_q8_0", "gemv_q8_0_m4", "gemv_q8_0_m8", 32, 34),
+    gguf.GGMLQuantizationType.IQ4_XS: ("gemv_iq4_xs", "gemv_iq4_xs_m4", None, 256, 136),
 }
 
 _initialized = False
@@ -621,7 +637,14 @@ def _compile_for_device(device_idx):
             return None
 
         fns = {}
-        for name in ("quantize_q8_1", "gemv_q4_k", "gemv_q5_k", "gemv_q6_k", "gemv_q8_0", "gemv_q8_0_m8", "gemv_iq4_xs"):
+        for name in (
+            "quantize_q8_1",
+            "gemv_q4_k", "gemv_q4_k_m4",
+            "gemv_q5_k", "gemv_q5_k_m4",
+            "gemv_q6_k", "gemv_q6_k_m4",
+            "gemv_q8_0", "gemv_q8_0_m4", "gemv_q8_0_m8",
+            "gemv_iq4_xs", "gemv_iq4_xs_m4",
+        ):
             fn = ctypes.c_void_p()
             if cuda.cuModuleGetFunction(ctypes.byref(fn), mod, name.encode("utf-8")) != 0:
                 _initialized = True
@@ -643,7 +666,7 @@ def _compile_for_device(device_idx):
 
 
 def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None):
-    """Fused NVRTC CUDA __dp4a M=1 GEMV for GGML quantized weights.
+    """Fused NVRTC CUDA __dp4a M=1..8 GEMV for GGML quantized weights.
 
     Returns output tensor matching x.shape[:-1] + (N,) and x.dtype, or None to
     fall back to Triton GEMV / PyTorch dequant.
@@ -661,11 +684,9 @@ def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None):
     if x.shape[-1] != K:
         return None
     M = x.numel() // K
-    if M < 1:
+    if M < 1 or M > 8:
         return None
-    if M > 1 and not (qtype == gguf.GGMLQuantizationType.Q8_0 and M <= 8):
-        return None
-    kernel_name, block_size, type_size = meta
+    m1_name, m4_name, m8_name, block_size, type_size = meta
     if K % block_size != 0:
         return None
     if qdata.numel() != (N * K // block_size) * type_size:
@@ -687,47 +708,59 @@ def fused_ggml_gemv_cuda(x, qdata, qtype, oshape, bias=None):
             bias = bias.to(dtype=x.dtype).contiguous()
         bias_ptr = bias.data_ptr()
 
-    q8_buf = torch.empty(M * (K // 32) * 40, dtype=torch.uint8, device=x.device)
+    # Choose BM tile size and chunk count (M=5..8 uses single m8 for Q8_0, two m4 slices otherwise)
+    if M == 1:
+        bm, n_chunks, kernel_name = 1, 1, m1_name
+    elif M <= 4:
+        bm, n_chunks, kernel_name = 4, 1, m4_name
+    elif m8_name is not None:
+        bm, n_chunks, kernel_name = 8, 1, m8_name
+    else:
+        bm, n_chunks, kernel_name = 4, 2, m4_name
+
+    n_q8 = K // 32
+    q8_buf = torch.empty(n_chunks * n_q8 * bm * 40, dtype=torch.uint8, device=x.device)
     out = torch.empty((*x.shape[:-1], N), dtype=x.dtype, device=x.device)
 
     stream = torch.cuda.current_stream(x.device).cuda_stream
 
-    # 1. Quantize x[M, K] -> Q8_1[M, K/32]
+    # 1. Quantize x[M, K] -> chunked [n_chunks, K/32, BM] Q8_1
     p_x = ctypes.c_uint64(x_flat.data_ptr())
     p_q8 = ctypes.c_uint64(q8_buf.data_ptr())
     p_K = ctypes.c_int(K)
     p_dt = ctypes.c_int(dtype_id)
-    args1 = (ctypes.c_void_p * 4)(
+    p_M = ctypes.c_int(M)
+    p_BM = ctypes.c_int(bm)
+    args1 = (ctypes.c_void_p * 6)(
         ctypes.addressof(p_x), ctypes.addressof(p_q8),
         ctypes.addressof(p_K), ctypes.addressof(p_dt),
+        ctypes.addressof(p_M), ctypes.addressof(p_BM),
     )
-    if _cuda.cuLaunchKernel(fns["quantize_q8_1"], K // 32, M, 1, 32, 1, 1, 0, stream, args1, None) != 0:
+    if _cuda.cuLaunchKernel(fns["quantize_q8_1"], n_q8, n_chunks * bm, 1, 32, 1, 1, 0, stream, args1, None) != 0:
         return None
 
     # 2. Launch __dp4a GEMV (1 warp per row, 4 rows per CTA)
     p_W = ctypes.c_uint64(qdata.data_ptr())
-    p_Y = ctypes.c_uint64(out.data_ptr())
     p_bias = ctypes.c_uint64(bias_ptr)
     p_N = ctypes.c_int(N)
     p_nb = ctypes.c_int(K // block_size)
     rows_per_cta = 4
     grid_x = (N + rows_per_cta - 1) // rows_per_cta
-    if M > 1:
-        p_M = ctypes.c_int(M)
+    chunk_q8_bytes = n_q8 * bm * 40
+    row_out_bytes = N * out.element_size()
+
+    fn = fns[kernel_name]
+    for c in range(n_chunks):
+        chunk_m = min(bm, M - c * bm)
+        p_q8_c = ctypes.c_uint64(q8_buf.data_ptr() + c * chunk_q8_bytes)
+        p_Y_c = ctypes.c_uint64(out.data_ptr() + c * bm * row_out_bytes)
+        p_cm = ctypes.c_int(chunk_m)
         args2 = (ctypes.c_void_p * 8)(
-            ctypes.addressof(p_W), ctypes.addressof(p_q8), ctypes.addressof(p_Y),
+            ctypes.addressof(p_W), ctypes.addressof(p_q8_c), ctypes.addressof(p_Y_c),
             ctypes.addressof(p_bias), ctypes.addressof(p_N), ctypes.addressof(p_nb),
-            ctypes.addressof(p_dt), ctypes.addressof(p_M),
+            ctypes.addressof(p_dt), ctypes.addressof(p_cm),
         )
-        if _cuda.cuLaunchKernel(fns["gemv_q8_0_m8"], grid_x, 1, 1, 32, rows_per_cta, 1, 0, stream, args2, None) != 0:
-            return None
-    else:
-        args2 = (ctypes.c_void_p * 7)(
-            ctypes.addressof(p_W), ctypes.addressof(p_q8), ctypes.addressof(p_Y),
-            ctypes.addressof(p_bias), ctypes.addressof(p_N), ctypes.addressof(p_nb),
-            ctypes.addressof(p_dt),
-        )
-        if _cuda.cuLaunchKernel(fns[kernel_name], grid_x, 1, 1, 32, rows_per_cta, 1, 0, stream, args2, None) != 0:
+        if _cuda.cuLaunchKernel(fn, grid_x, 1, 1, 32, rows_per_cta, 1, 0, stream, args2, None) != 0:
             return None
 
     return out
