@@ -7,6 +7,10 @@ from .triton_dequant import (
     TRITON_AVAILABLE,
     dequantize_q4_k_triton,
     dequantize_q6_k_triton,
+    dequantize_q5_k_triton,
+    dequantize_q3_k_triton,
+    dequantize_q2_k_triton,
+    dequantize_iq4_xs_triton,
 )
 
 
@@ -339,4 +343,8 @@ dequantize_functions = {
 _TRITON_DEQUANT_FUNCTIONS = {
     gguf.GGMLQuantizationType.Q4_K: dequantize_q4_k_triton,
     gguf.GGMLQuantizationType.Q6_K: dequantize_q6_k_triton,
+    gguf.GGMLQuantizationType.Q5_K: dequantize_q5_k_triton,
+    gguf.GGMLQuantizationType.Q3_K: dequantize_q3_k_triton,
+    gguf.GGMLQuantizationType.Q2_K: dequantize_q2_k_triton,
+    gguf.GGMLQuantizationType.IQ4_XS: dequantize_iq4_xs_triton,
 } if TRITON_AVAILABLE else {}

@@ -2,6 +2,7 @@
 import warnings
 import logging
 import struct
+import threading
 import torch
 import gguf
 import numpy as np
@@ -10,6 +11,12 @@ import os
 
 from .ops import GGMLTensor
 from .dequant import is_quantized, dequantize_tensor
+
+try:
+    import comfy.memory_management
+    _TENSOR_FILE_SLICE_CLS = getattr(comfy.memory_management, "TensorFileSlice", None)
+except Exception:
+    _TENSOR_FILE_SLICE_CLS = None
 
 
 class FastGGUFReader(gguf.GGUFReader):
@@ -198,6 +205,14 @@ def gguf_sd_loader(path, handle_prefix="model.diffusion_model.", is_text_model=F
         logging.warning(f"Warning: This gguf model file is loaded in compatibility mode '{compat}' [arch:{arch_str}]")
 
     # main loading loop
+    use_file_slice = (
+        _TENSOR_FILE_SLICE_CLS is not None
+        and getattr(comfy.memory_management, "aimdo_enabled", False)
+    )
+    file_ref = open(path, "rb") if use_file_slice else None
+    file_lock = threading.Lock() if use_file_slice else None
+    real_path = os.path.realpath(path) if use_file_slice else None
+
     state_dict = {}
     qtype_dict = {}
     for sd_key, tensor in tensors:
@@ -208,6 +223,18 @@ def gguf_sd_loader(path, handle_prefix="model.diffusion_model.", is_text_model=F
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="The given NumPy array is not writable")
             torch_tensor = torch.from_numpy(tensor.data) # mmap
+
+        if (
+            use_file_slice
+            and torch_tensor.storage_offset() == 0
+            and torch_tensor.is_contiguous()
+            and torch_tensor.numel() * torch_tensor.element_size() == tensor.data.nbytes
+        ):
+            storage = torch_tensor.untyped_storage()
+            storage._comfy_tensor_file_slice = _TENSOR_FILE_SLICE_CLS(
+                file_ref, file_lock, int(tensor.data_offset), int(tensor.data.nbytes)
+            )
+            storage._comfy_source_path = real_path
 
         shape = get_orig_shape(reader, tensor_name)
         if shape is None:
