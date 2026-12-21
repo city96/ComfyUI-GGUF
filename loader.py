@@ -91,7 +91,7 @@ class FastGGUFReader(gguf.GGUFReader):
         return None
 
 IMG_ARCH_LIST = {"flux", "sd1", "sdxl", "sd3", "aura", "hidream", "cosmos", "ltxv", "hyvid", "wan", "lumina2", "qwen_image"}
-TXT_ARCH_LIST = {"t5", "t5encoder", "llama", "mistral3", "qwen2", "qwen2vl", "qwen3", "qwen3vl", "gemma2", "gemma3"}
+TXT_ARCH_LIST = {"t5", "t5encoder", "llama", "mistral3", "qwen2", "qwen2vl", "qwen3", "qwen3vl", "qwen35", "gemma2", "gemma3"}
 VIS_TYPE_LIST = {"clip-vision", "mmproj"}
 
 def get_orig_shape(reader, tensor_name):
@@ -142,12 +142,12 @@ def get_gguf_metadata(reader):
             if len(field.types) == 1:  # Simple scalar fields only
                 if field.types[0] == gguf.GGUFValueType.STRING:
                     metadata[field_name] = str(field.parts[field.data[-1]], "utf-8")
-                elif field.types[0] == gguf.GGUFValueType.INT32:
-                    metadata[field_name] = int(field.parts[field.data[-1]])
+                elif field.types[0] in (gguf.GGUFValueType.INT32, gguf.GGUFValueType.UINT32):
+                    metadata[field_name] = int(field.parts[field.data[-1]].item())
                 elif field.types[0] == gguf.GGUFValueType.F32:
-                    metadata[field_name] = float(field.parts[field.data[-1]])
+                    metadata[field_name] = float(field.parts[field.data[-1]].item())
                 elif field.types[0] == gguf.GGUFValueType.BOOL:
-                    metadata[field_name] = bool(field.parts[field.data[-1]])
+                    metadata[field_name] = bool(field.parts[field.data[-1]].item())
         except:
             continue
     return metadata
@@ -234,8 +234,8 @@ def gguf_sd_loader(path, handle_prefix="model.diffusion_model.", is_text_model=F
     # print loaded tensor type counts
     logging.info("gguf qtypes: " + ", ".join(f"{k} ({v})" for k, v in qtype_dict.items()))
 
-    # mark largest tensor for vram estimation (skip token_embd since Embedding dequantizes indexed rows only)
-    qsd = {k:v for k,v in state_dict.items() if is_quantized(v) and not (is_text_model and k == "token_embd.weight")}
+    # mark largest tensor for vram estimation (skip token_embd & output/lm_head on text models)
+    qsd = {k:v for k,v in state_dict.items() if is_quantized(v) and not (is_text_model and k in ("token_embd.weight", "output.weight"))}
     if len(qsd) > 0:
         max_key = max(qsd.keys(), key=lambda k: qsd[k].numel())
         state_dict[max_key].is_largest_weight = True
@@ -291,6 +291,33 @@ GEMMA3_SD_MAP.update({
     "post_attention_norm": "post_attention_layernorm",
 })
 
+QWEN35_SD_MAP = {
+    "blk.": "model.language_model.layers.",
+    "attn_norm": "input_layernorm",
+    "post_attention_norm": "post_attention_layernorm",
+    "attn_q_norm.": "self_attn.q_norm.",
+    "attn_k_norm.": "self_attn.k_norm.",
+    "attn_qkv": "linear_attn.in_proj_qkv",
+    "attn_gate": "linear_attn.in_proj_z",
+    "attn_q": "self_attn.q_proj",
+    "attn_k": "self_attn.k_proj",
+    "attn_v": "self_attn.v_proj",
+    "attn_output": "self_attn.o_proj",
+    "ssm_alpha": "linear_attn.in_proj_a",
+    "ssm_beta": "linear_attn.in_proj_b",
+    "ssm_out": "linear_attn.out_proj",
+    "ssm_conv1d": "linear_attn.conv1d",
+    "ssm_dt.bias": "linear_attn.dt_bias",
+    "ssm_a": "linear_attn.A_log",
+    "ssm_norm": "linear_attn.norm",
+    "ffn_up": "mlp.up_proj",
+    "ffn_down": "mlp.down_proj",
+    "ffn_gate": "mlp.gate_proj",
+    "token_embd": "model.language_model.embed_tokens",
+    "output_norm": "model.language_model.norm",
+    "output.weight": "lm_head.weight",
+}
+
 CLIP_VISION_SD_MAP = {
     "mm.": "visual.merger.mlp.",
     "v.post_ln.": "visual.merger.ln_q.",
@@ -344,6 +371,104 @@ def gemma3_norm_corrections(sd):
                 sd[key] = sd[key].float() - 1.0
             corrected += 1
     #logging.info(f"Gemma3: Applied -1 norm correction to {corrected} tensors")
+    return sd
+
+def _unreorder_v_heads(tensor, dim, num_k_heads, num_v_per_k, head_dim):
+    """Inverse of llama.cpp _LinearAttentionVReorderBase._reorder_v_heads (tiled -> grouped)."""
+    shape = list(tensor.shape)
+    if dim < 0:
+        dim += len(shape)
+    new_shape = shape[:dim] + [num_v_per_k, num_k_heads, head_dim] + shape[dim + 1:]
+    tensor = tensor.reshape(*new_shape)
+    perm = list(range(len(new_shape)))
+    perm[dim], perm[dim + 1] = perm[dim + 1], perm[dim]
+    return tensor.permute(*perm).contiguous().reshape(*shape)
+
+def _rewrap_ggml(raw, orig):
+    if isinstance(orig, GGMLTensor):
+        out = GGMLTensor(raw, tensor_type=orig.tensor_type, tensor_shape=orig.tensor_shape)
+        if getattr(orig, "is_largest_weight", False):
+            out.is_largest_weight = True
+        return out
+    return raw
+
+def qwen35_corrections(sd, metadata=None):
+    # Reverse llama.cpp Qwen3.5 conversions:
+    # 1. +1 RMSNorm offset (excluding linear_attn.norm which uses add=False)
+    # 2. ssm_a = -exp(A_log) -> A_log = log(-ssm_a)
+    # 3. 2D conv1d -> 3D (C, 1, K)
+    # 4. V-head reorder (tiled -> grouped) when num_k_heads != num_v_heads
+    metadata = metadata or {}
+    num_k_heads = int(metadata.get("qwen35.ssm.group_count", 0))
+    num_v_heads = int(metadata.get("qwen35.ssm.time_step_rank", 0))
+    head_k_dim = int(metadata.get("qwen35.ssm.state_size", 0))
+    inner_size = int(metadata.get("qwen35.ssm.inner_size", 0))
+    head_v_dim = (inner_size // num_v_heads) if (inner_size > 0 and num_v_heads > 0) else head_k_dim
+    need_v_reorder = (
+        num_k_heads > 0 and num_v_heads > 0 and num_k_heads != num_v_heads
+        and head_k_dim > 0 and head_v_dim > 0 and (num_v_heads % num_k_heads == 0)
+    )
+    num_v_per_k = (num_v_heads // num_k_heads) if need_v_reorder else 1
+    qk_dim = 2 * num_k_heads * head_k_dim
+
+    norm_patterns = (
+        "input_layernorm.weight",
+        "post_attention_layernorm.weight",
+        "self_attn.q_norm.weight",
+        "self_attn.k_norm.weight",
+        "model.language_model.norm.weight",
+        "model.norm.weight",
+    )
+    for key in list(sd.keys()):
+        val = sd[key]
+        if any(p in key for p in norm_patterns):
+            t = dequantize_tensor(val, dtype=torch.float32) if is_quantized(val) else torch.Tensor(val.data).float()
+            sd[key] = t - 1.0
+        elif key.endswith("linear_attn.A_log"):
+            t = dequantize_tensor(val, dtype=torch.float32) if is_quantized(val) else torch.Tensor(val.data).float()
+            t = torch.log((-t).clamp_min(1e-12))
+            if need_v_reorder and t.ndim == 1:
+                t = _unreorder_v_heads(t.unsqueeze(-1), 0, num_k_heads, num_v_per_k, 1).squeeze(-1)
+            sd[key] = t
+        elif key.endswith("linear_attn.dt_bias"):
+            if need_v_reorder:
+                t = dequantize_tensor(val, dtype=torch.float32) if is_quantized(val) else torch.Tensor(val.data).float()
+                if t.ndim == 1:
+                    t = _unreorder_v_heads(t.unsqueeze(-1), 0, num_k_heads, num_v_per_k, 1).squeeze(-1)
+                sd[key] = t
+        elif key.endswith("linear_attn.conv1d.weight"):
+            t = dequantize_tensor(val, dtype=torch.float32) if is_quantized(val) else torch.Tensor(val.data)
+            if need_v_reorder and t.ndim == 2:
+                qk_part = t[:qk_dim]
+                v_part = _unreorder_v_heads(t[qk_dim:], 0, num_k_heads, num_v_per_k, head_v_dim)
+                t = torch.cat([qk_part, v_part], dim=0)
+            if t.ndim == 2:
+                t = t.unsqueeze(1)
+            sd[key] = t
+        elif need_v_reorder and key.endswith("linear_attn.in_proj_qkv.weight"):
+            raw = torch.Tensor(val.data)
+            qk_part = raw[:qk_dim]
+            v_part = _unreorder_v_heads(raw[qk_dim:], 0, num_k_heads, num_v_per_k, head_v_dim)
+            sd[key] = _rewrap_ggml(torch.cat([qk_part, v_part], dim=0), val)
+        elif need_v_reorder and key.endswith("linear_attn.in_proj_z.weight"):
+            raw = torch.Tensor(val.data)
+            sd[key] = _rewrap_ggml(_unreorder_v_heads(raw, 0, num_k_heads, num_v_per_k, head_v_dim), val)
+        elif need_v_reorder and key.endswith(("linear_attn.in_proj_a.weight", "linear_attn.in_proj_b.weight")):
+            raw = torch.Tensor(val.data)
+            sd[key] = _rewrap_ggml(_unreorder_v_heads(raw, 0, num_k_heads, num_v_per_k, 1), val)
+        elif need_v_reorder and key.endswith("linear_attn.out_proj.weight"):
+            if is_quantized(val):
+                block_size, type_size = gguf.GGML_QUANT_SIZES[val.tensor_type]
+                if head_v_dim % block_size == 0:
+                    raw = torch.Tensor(val.data)
+                    head_bytes = (head_v_dim // block_size) * type_size
+                    sd[key] = _rewrap_ggml(_unreorder_v_heads(raw, 1, num_k_heads, num_v_per_k, head_bytes), val)
+                else:
+                    t = dequantize_tensor(val, dtype=torch.bfloat16)
+                    sd[key] = _unreorder_v_heads(t, 1, num_k_heads, num_v_per_k, head_v_dim)
+            else:
+                t = torch.Tensor(val.data)
+                sd[key] = _unreorder_v_heads(t, 1, num_k_heads, num_v_per_k, head_v_dim)
     return sd
 
 def strip_quant_suffix(name):
@@ -561,7 +686,7 @@ def gguf_clip_loader(path):
             # non-standard Comfy-Org tokenizer
             sd["spiece_model"] = gguf_tokenizer_loader(path, sd[temb_key].shape)
         sd = sd_map_replace(sd, T5_SD_MAP)
-    elif arch in {"llama", "mistral3", "qwen2", "qwen2vl", "qwen3", "qwen3vl", "gemma2", "gemma3"}:
+    elif arch in {"llama", "mistral3", "qwen2", "qwen2vl", "qwen3", "qwen3vl", "qwen35", "gemma2", "gemma3"}:
         # TODO: pass model_options["vocab_size"] to loader somehow
         temb_key = "token_embd.weight"
         if temb_key in sd and sd[temb_key].shape[0] >= (64 * 1024):
@@ -573,6 +698,9 @@ def gguf_clip_loader(path):
         if arch in {"gemma2", "gemma3"}:
             sd = sd_map_replace(sd, GEMMA3_SD_MAP)
             sd = gemma3_norm_corrections(sd)
+        elif arch == "qwen35":
+            sd = sd_map_replace(sd, QWEN35_SD_MAP)
+            sd = qwen35_corrections(sd, extra.get("metadata"))
         else:
             sd = sd_map_replace(sd, LLAMA_SD_MAP)
         if arch == "llama":

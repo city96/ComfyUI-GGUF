@@ -24,7 +24,7 @@ This fork focuses on making **GGUF Text Encoders (TE)** fast, memory-efficient, 
   - Removed eager CPU `dequantize_tensor()` on `token_embd.weight` in `gguf_clip_loader()`.
   - Updated `GGMLOps.Embedding.forward_ggml_cast_weights()` to slice **only the requested token rows** (`self.weight.data[input]`), transfer just those ~100 KB to GPU, and dequantize only those rows (`max_abs_diff = 0.0`). Falls back to the full path if LoRA `patches` or `max_norm` are present.
   - Added `keep_on_cpu()` + `_apply()` override on `GGMLOps.Embedding` and filtered unpatched large `Embedding` modules (`vocab >= 64k`) in `GGUFModelPatcher._load_list()` so `token_embd.weight` stays on CPU with **0 MB VRAM**.
-  - Excluded `token_embd.weight` from `is_largest_weight` VRAM temp-buffer estimation.
+  - Excluded `token_embd.weight` and `output.weight` (`lm_head.weight`) from `is_largest_weight` VRAM temp-buffer estimation, and kept `lm_head` out of `GGUFModelPatcher._load_list()` (never used during Text Encoding). On large-vocab models like Qwen 3.5 9B (`248k × 4096`), leaving `lm_head` in `_load_list()` / `is_largest_weight` caused a **7,195 MB** offload buffer reservation that forced `0.00 MB loaded` on GPU in `lowvram` mode.
 - **Result:** **0 MB VRAM** for `token_embd.weight` (**−319 MB** on Qwen3 Q4, **−778 MB** on Qwen3 Q8, **−1–2 GB** on UMT5/Gemma), **0.53–1.20 ms** per 77-token lookup, **bit-identical output (`max_abs_diff = 0.0`)**.
 
 ### 3. `dequant.py` & `ops.py` Hot-Path Cleanup
@@ -47,7 +47,8 @@ This fork focuses on making **GGUF Text Encoders (TE)** fast, memory-efficient, 
 - **Result:** Offloaded `lowvram` GGUF layers now pin cleanly (`is_pinned() == True`, ~2.3× faster H2D), obey ComfyUI's `MAX_PINNED_MEMORY` budget, and unpin cleanly on unload.
 
 ### 6. Additional Text Encoder Architectures (`loader.py`)
-- Added `gemma2` (with `GEMMA3_SD_MAP`, `-1.0` RMSNorm correction, and SentencePiece tokenizer), `qwen2`, and `mistral3` (with Tekken tokenizer support for 131072-vocab models) to `TXT_ARCH_LIST`.
+- Added `gemma2` (with `GEMMA3_SD_MAP`, `-1.0` RMSNorm correction, and SentencePiece tokenizer), `qwen2`, `mistral3` (with Tekken tokenizer support for 131072-vocab models), and **`qwen35`** (for **MOSS-Image** / **PAN 2** / Qwen 3.5 0.8B–27B) to `TXT_ARCH_LIST`.
+- For `qwen35`, added `QWEN35_SD_MAP` (using the `model.language_model.` prefix expected by ComfyUI's `detect_te_model()`, mapping hybrid Gated DeltaNet `attn_qkv`/`attn_gate`/`ssm_*` + full-attention `attn_q/k/v/output`) and `qwen35_corrections()` reversing all `llama.cpp` conversions: `+1.0` RMSNorm offset (excluding `linear_attn.norm` which uses `add=False`), `ssm_a = -exp(A_log) -> A_log = log(-ssm_a)`, 2D→3D `conv1d.weight` unsqueeze, and `_unreorder_v_heads` (tiled→grouped inverse of `llama.cpp`'s `_LinearAttentionVReorderBase._reorder_v_heads` across all 8 DeltaNet tensors, done losslessly in-place on quantized blocks when `head_v_dim % block_size == 0`). Also fixed `get_gguf_metadata()` to handle `UINT32` + `.item()` under NumPy 2.x.
 
 ### 7. Explicit Guard for `TextGenerate` / `TextGenerateV2` (`nodes.py`)
 - **Cause:** Text generation runs 1 forward pass per token (hundreds of passes, capping pure-PyTorch `dequant.py` at ~2–5 tok/s) and hits two issues on tied-embedding LLMs like Qwen3: (1) `BaseQwen3.logits()` passes `embed_tokens` directly to ComfyUI's `cast_bias_weight`, and (2) `GGMLOps` does not wrap `RMSNorm`, so `GGMLTensor` propagates onto activations where upstream `GGMLTensor.clone()` returns `self`.
@@ -65,6 +66,7 @@ This fork focuses on making **GGUF Text Encoders (TE)** fast, memory-efficient, 
 | `token_embd.weight` VRAM (`Q4_K` / `Q8_0`) | `778 MB` / `778 MB` | **`0 MB` on GPU** (CPU-resident; `0.53–1.20 ms` / 77 tokens) |
 | Partial `lowvram` load (`Q8_0`, 2.1 GB usable VRAM) | GPU-bounce detach + unpinned H2D | **CPU detach + pinned DMA** (`1949 MB` loaded, `2173 MB` offloaded, `4122 MB` total vs `4864 MB` before) |
 | Row-indexed `Embedding` numerical accuracy | — | **`max_abs_diff = 0.0`** |
+| `Qwen3.5-9B-Q8_0.gguf` (`moss_image` TE, 427/427 LM keys) | Unsupported | **`0.075 s` load**, **`cos = 0.999558`** vs `qwen3.5_9b_int8_convrot.safetensors` |
 
 ---
 
@@ -74,8 +76,8 @@ This fork focuses on making **GGUF Text Encoders (TE)** fast, memory-efficient, 
    - Match core ComfyUI's `CLIPLoader` / `DualCLIPLoader` optional `device` widget so users can force a GGUF TE onto CPU and keep their diffusion model permanently resident in VRAM.
 2. **Native `ModelPatcherDynamic` / `comfy_aimdo` integration (`ops.py`, `nodes.py`)**
    - Pick up where upstream PR #427 left off: expose GGUF weights via ComfyUI's `comfy.quant_ops.QuantizedTensor` / `QuantizedLayout` (or a `ModelPatcherDynamic` subclass with a fallback for older ComfyUI builds) so GGUF gets `aimdo` VBAR paging, pinned `HostBuffer` streaming, and async prefetching without modifying ComfyUI core.
-3. **Hybrid / Next-Gen TE Architectures (`loader.py`)**
-   - Add `qwen35` (for `moss_image` 9B TE — hybrid Gated DeltaNet + full attention) and `gemma4` once verified against real GGUF files and `llama.cpp`'s `convert_hf_to_gguf.py`.
+3. **Next-Gen TE Architectures (`loader.py`)**
+   - Add `gemma4` (and `qwen35` mmproj vision encoder if needed) once verified against real GGUF files and `llama.cpp`'s `convert_hf_to_gguf.py`.
    - Consider a safe fallback warning for unknown standard `blk.*` LLM architectures that match `LLAMA_SD_MAP`.
 4. **Mixed GGUF + Scaled FP8 in `DualCLIPLoaderGGUF` (`nodes.py`)**
    - Remove the `NotImplementedError` when pairing a GGUF encoder (e.g. `t5xxl` Q4_K) with a scaled FP8 encoder (e.g. `clip_l` FP8) by scoping `GGMLOps` per sub-model instead of globally.
@@ -84,8 +86,33 @@ This fork focuses on making **GGUF Text Encoders (TE)** fast, memory-efficient, 
 
 ---
 
+## Checklist When Adding a New TE Architecture
+
+Follow this sequence every time a new GGUF text encoder architecture (e.g. `gemma4`, future Qwen/Mistral/T5 variants) is added:
+
+1. **Read `llama.cpp` converter source first:** Inspect `llama.cpp/conversion/*.py` (`modify_tensors`, mixins like `_LinearAttentionVReorderBase`, `_SHARED_INPUT_MERGES`) and `llama.cpp/src/models/<arch>.cpp` to list every non-trivial weight transformation:
+   - Head permutations (`_reorder_v_heads`, RoPE Q/K permutes)
+   - RMSNorm `+1.0` offsets (and verify which norms do **not** use `add=True`, e.g. `linear_attn.norm`)
+   - Parameter reparameterizations (e.g. `ssm_a = -exp(A_log)` -> `A_log = log(-ssm_a)`)
+   - Shape changes (e.g. 2D `conv1d` -> 3D `(C, 1, K)`)
+   - Merged or split projections (`attn_qkv_gate`, `ssm_beta_alpha`, etc.)
+2. **Check ComfyUI's `detect_te_model()` (`comfy/sd.py`):** Confirm the exact key prefix (`model.language_model.` vs `model.`) and key shapes ComfyUI uses to detect the model size and route to the right `CLIPType` / tokenizer.
+3. **Check key-map ordering (`loader.py`):** Put longer/more-specific substrings before shorter ones in `*_SD_MAP` (e.g. `attn_qkv` before `attn_q`, `ssm_alpha` before `ssm_a`) so `sd_map_replace()` never causes partial substring collisions.
+4. **Verify `0` missing/unexpected LM keys:** Load through `CLIPLoaderGGUF.load_patcher()` and assert zero missing language-model keys (missing `visual.*` keys are expected for text-only GGUFs without mmproj).
+5. **Verify `lowvram` VRAM budgeting & pinning:** Test `patcher.load(lowvram_model_memory=2GB, full_load=False)` and check the log:
+   - `buffer reserved` should be ~150–300 MB (not multi-GB from `token_embd` or `lm_head` being marked `is_largest_weight` or left in `_load_list()`).
+   - `loaded` should fill most of usable VRAM (never `0.00 MB loaded`).
+   - Offloaded `GGMLTensor` layers should detach on CPU and pin cleanly (`is_pinned() == True`).
+6. **Verify numerical accuracy against a reference safetensors checkpoint:**
+   - Compare individual non-rotated tensors (norms, `A_log`, `dt_bias`, `conv1d`, biases): expect `max_diff = 0.0`, `cos = 1.0`.
+   - Compare final end-to-end `encode_from_tokens_scheduled()` conditioning on the same prompt: expect **`cos > 0.999`** (do not rely on `finite=True` alone).
+
+---
+
 ## Engineering Guardrails for Future Changes
 
 - **Zero ComfyUI core edits & zero new dependencies:** All changes must stay inside `ComfyUI-GGUF` and use only PyTorch, `gguf`, `numpy`, and existing ComfyUI APIs.
+- **Check `llama.cpp` converter source first before implementing any new GGUF architecture:** Do not guess tensor conversions from key names or value ranges alone. Always inspect `llama.cpp`'s `conversion/*.py` (`modify_tensors`, mixins like `_LinearAttentionVReorderBase`, `_SHARED_INPUT_MERGES`) and `src/models/<arch>.cpp` first to catch non-obvious transformations such as head permutations (`_reorder_v_heads`, RoPE Q/K permute), RMSNorm `+1.0` offsets, `ssm_a = -exp(A_log)`, conv1d squeezes, or merged projections.
+- **Verify against a reference safetensors checkpoint whenever available:** Compare both individual non-rotated tensors (`max_diff = 0.0`, `cos = 1.0`) and the final end-to-end encoded conditioning tensor (`cos > 0.999`) — never rely on `finite=True` alone.
 - **Preserve backward compatibility:** Keep fallbacks for LoRA-patched weights (`weight.patches`), `max_norm` embeddings, and older ComfyUI builds where applicable.
 - **Verify before pushing:** Always run `py_compile`, verify `max_abs_diff = 0.0` against reference dequantization, and test **both** `full_load=True` and `lowvram` (`full_load=False`) paths.

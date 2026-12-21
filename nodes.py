@@ -126,11 +126,13 @@ class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
     named_modules_to_munmap = {}
 
     def _keep_module_on_cpu(self, n, m):
-        keep_fn = getattr(m, "keep_on_cpu", None)
-        if keep_fn is None or not keep_fn():
-            return False
         weight_key = f"{n}.weight"
-        return weight_key not in self.patches and weight_key not in self.weight_wrapper_patches
+        if weight_key in self.patches or weight_key in self.weight_wrapper_patches:
+            return False
+        if n.endswith("lm_head") and isinstance(m, torch.nn.Linear):
+            return True
+        keep_fn = getattr(m, "keep_on_cpu", None)
+        return keep_fn is not None and keep_fn()
 
     def _load_list(self, *args, **kwargs):
         loading = super()._load_list(*args, **kwargs)
