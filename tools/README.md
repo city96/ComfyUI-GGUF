@@ -137,3 +137,16 @@ Some text encoders only read an intermediate layer (for example, MiniMax H3 uses
 python tools/strip_gguf_layers.py --input Qwen3-VL-32B-Instruct-Q4_K_M.gguf --output Qwen3-VL-32B-MiniMaxH3-50L-Q4_K_M.gguf --max-layers 50
 ```
 *(Optional: omit `--max-layers` to strip only `output.weight`, or pass `--keep-lm-head` to keep `output.weight`.)*
+
+## Benchmarking Text Encoders (`benchmark_te.py`)
+
+Compares GGUF (`Legacy` + `Dynamic VRAM`) and/or native `.safetensors` text encoders in isolated subprocesses, reporting load time, cold/warm encode speed, and both **input embedding** and **final conditioning** accuracy (`MaxDiff / Cosine Sim`):
+
+```cmd
+python tools/benchmark_te.py --model Qwen3-4B-UD-Q4_K_XL.gguf qwen_3_4b_int8.safetensors --clip-type lumina2
+```
+
+With an explicit `mmproj` (or pass `--only-dynamic` to skip legacy GGUF runs):
+```cmd
+python tools/benchmark_te.py --model Qwen3-VL-32B-instruct-pruned-Q4_K_M.gguf --clip-type minimax --mmproj mmproj\mmproj-qwen3vl-32b-instruct-BF16.gguf
+```
