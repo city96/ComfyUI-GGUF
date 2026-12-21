@@ -329,6 +329,25 @@ def _patch_gguf_logits(cond_stage_model):
                         QuantizedTensor(head_w._qdata, "GGMLLayout", new_params), requires_grad=False
                     )
 
+        # NOTE: Temporary GGUF MTP override — force enabled native MTP modes (e.g.
+        # "auto"/True -> M=8) to "3" (M=4). Our NVRTC __dp4a K-quant kernels run in
+        # a single pass for M<=4 (80-88 tok/s) but take two BM=4 passes for M=5..8
+        # (~50 tok/s), and even on single-pass Q8_0, K=3 slightly beats K=7 due to
+        # lower draft lm_head overhead. Revisit or remove if ComfyUI changes MTP_MODES
+        # keys or if a single-pass M=8 Tensor Core kernel is added later.
+        if getattr(m, "mtp", None) is not None and hasattr(m, "generate"):
+            orig_generate = m.generate
+
+            def _make_mtp3_generate(fallback_fn):
+                def _mtp3_generate(*args, **kwargs):
+                    mtp_val = kwargs.get("mtp", True)
+                    if mtp_val and not (isinstance(mtp_val, str) and mtp_val.startswith("dflash")):
+                        kwargs["mtp"] = "3"
+                    return fallback_fn(*args, **kwargs)
+                return _mtp3_generate
+
+            m.generate = _make_mtp3_generate(orig_generate)
+
 
 def _enable_llama_cuda_graphs(cond_stage_model):
     """Enable ComfyUI's built-in FixedKV + CUDA graph capture on Llama2_-based
