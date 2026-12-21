@@ -128,3 +128,12 @@ Or convert a full HuggingFace directory (replace `--model-file ... --config-dir 
 python tools/convert_ph3_gguf.py --model-dir path\to\hf_dir --llama-cpp path\to\llama.cpp --outtype q8_0 --output p-h3-image-Qwen3VL-4B-Q8_0.gguf
 ```
 *(Pass `--mmproj-output mmproj-F16.gguf` to also export the vision `mmproj` GGUF in the same run.)*
+
+## Stripping Unused Layers / `lm_head` (`strip_gguf_layers.py`)
+
+Some text encoders only read an intermediate layer (for example, MiniMax H3 uses only the first 50 of 64 layers of `Qwen3-VL-32B`) and never use `output.weight` (`lm_head`). `strip_gguf_layers.py` losslessly removes trailing `blk.N.*` layers and `output.weight` from any existing quantized GGUF without re-quantizing (e.g. shrinking `Qwen3-VL-32B-Instruct-Q4_K_M.gguf` from ~19.8 GB to ~14.9 GB):
+
+```cmd
+python tools/strip_gguf_layers.py --input Qwen3-VL-32B-Instruct-Q4_K_M.gguf --output Qwen3-VL-32B-MiniMaxH3-50L-Q4_K_M.gguf --max-layers 50
+```
+*(Optional: omit `--max-layers` to strip only `output.weight`, or pass `--keep-lm-head` to keep `output.weight`.)*
