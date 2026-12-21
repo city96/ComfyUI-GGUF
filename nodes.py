@@ -262,7 +262,10 @@ class CLIPLoaderGGUF:
             "required": {
                 "clip_name": (s.get_filename_list(),),
                 "type": base["required"]["type"],
-            }
+            },
+            "optional": {
+                "mmproj": (s.get_mmproj_filename_list(), {"default": "auto"}),
+            },
         }
 
     RETURN_TYPES = ("CLIP",)
@@ -277,11 +280,18 @@ class CLIPLoaderGGUF:
         files += folder_paths.get_filename_list("clip_gguf")
         return sorted(files)
 
-    def load_data(self, ckpt_paths):
+    @classmethod
+    def get_mmproj_filename_list(s):
+        gguf_files = sorted(folder_paths.get_filename_list("clip_gguf"))
+        mmproj_first = [f for f in gguf_files if "mmproj" in f.lower()]
+        others = [f for f in gguf_files if "mmproj" not in f.lower()]
+        return ["auto", "none"] + mmproj_first + others
+
+    def load_data(self, ckpt_paths, mmproj_path=None):
         clip_data = []
         for p in ckpt_paths:
             if p.endswith(".gguf"):
-                sd = gguf_clip_loader(p)
+                sd = gguf_clip_loader(p, mmproj_path=mmproj_path)
             else:
                 sd = comfy.utils.load_torch_file(p, safe_load=True)
                 if "scaled_fp8" in sd: # NOTE: Scaled FP8 would require different custom ops, but only one can be active
@@ -303,10 +313,11 @@ class CLIPLoaderGGUF:
         clip.cond_stage_model.generate = _unsupported_gguf_generate
         return clip
 
-    def load_clip(self, clip_name, type="stable_diffusion"):
+    def load_clip(self, clip_name, type="stable_diffusion", mmproj="auto"):
         clip_path = folder_paths.get_full_path("clip", clip_name)
+        mmproj_path = mmproj if mmproj in ("auto", "none", None) else folder_paths.get_full_path("clip", mmproj)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        return (self.load_patcher([clip_path], clip_type, self.load_data([clip_path])),)
+        return (self.load_patcher([clip_path], clip_type, self.load_data([clip_path], mmproj_path=mmproj_path)),)
 
 class DualCLIPLoaderGGUF(CLIPLoaderGGUF):
     @classmethod

@@ -47,3 +47,25 @@ Initial support for quantizing T5 has also been added recently, these can be use
 - [t5_v1.1-xxl GGUF](https://huggingface.co/city96/t5-v1_1-xxl-encoder-gguf)
 
 See the instructions in the [tools](https://github.com/city96/ComfyUI-GGUF/tree/main/tools) folder for how to create your own quants.
+
+## Supported Text Encoders (GGUF)
+
+`CLIPLoader (GGUF)` includes an optional `mmproj` selector (`auto` by default, `none` to skip vision weights for text-to-image, or an explicit `.gguf` file).
+
+> [!NOTE]
+> `Text Generate` / `TextGenerateV2` nodes are intentionally disabled on GGUF CLIP loaders (use native `.safetensors` models for multi-token text generation).
+
+| Text Encoder | GGUF `arch` | ComfyUI Models | `mmproj` / Vision Status |
+|---|---|---|---|
+| **T5 / UMT5** (Base / XL / XXL) | `t5`, `t5encoder` | SD3, Flux 1, Wan 2.1/2.2, Mochi, CogVideoX, LTXV, PixArt, Cosmos, HiDream, Chroma, Stable Audio | Text-only (no `mmproj` needed) |
+| **Llama 3 8B** | `llama` | HunyuanVideo, HiDream | Text-only |
+| **Mistral 3** (Small 24B, Ministral 3 3B) | `llama`, `mistral3` | Flux 2 | Text-only |
+| **Qwen 2.5** (3B, 7B) | `qwen2` | OmniGen 2 (t2i), Qwen-Image (t2i), HunyuanImage | Text-only |
+| **Qwen 2.5-VL** (3B, 7B) | `qwen2vl` | Qwen-Image-Edit, OmniGen 2 (edit) | **Supported** — requires matching `mmproj` GGUF for image edit |
+| **Qwen 3** (0.6B, 2B, 4B, 8B) | `qwen3` | Z-Image, ACE 1.5, Anima, Flux 2 | Text-only |
+| **Qwen 3-VL** (2B, 4B, 8B, 32B) | `qwen3vl` | Krea 2, Flux 3, Fibo 2, JoyImage, Ideogram 4, Boogu-Image, MiniMax H3 (`p-h3-image`) | **Verified** — requires `mmproj` for ComfyUI detection & image edit (`p-h3-image` also needs `text_connector.*`, see [tools/README.md](tools/README.md)) |
+| **Qwen 3.5** (0.8B, 2B, 4B, 9B, 27B) | `qwen35` | MOSS-Image, PAN 2 | **Text-to-image verified**; `mmproj` for image edit implemented (*untested on real file*) |
+| **Gemma 2 2B** | `gemma2` | Lumina 2, PixelDiT | Text-only |
+| **Gemma 3** (4B, 12B) | `gemma3` | Newbie, LTX-2 | Text-only (`Gemma3_4B_Vision` `mmproj` not yet wired) |
+
+**Not yet supported as GGUF:** Gemma 4, GPT-OSS 20B, T5-Gemma, ByT5 Small Glyph, Jina CLIP v2, WeVisOne, Ming-Image. Classic CLIP-L / CLIP-H / CLIP-G should remain `.safetensors` (can be paired with GGUF in `DualCLIPLoader (GGUF)`).

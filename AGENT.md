@@ -46,9 +46,14 @@ This fork focuses on making **GGUF Text Encoders (TE)** fast, memory-efficient, 
 - **Fix:** Updated `GGUFModelPatcher.pin_weight_to_device()` and `unpin_weight()` to pass a zero-copy `torch.Tensor(weight.data)` view (same `data_ptr()`) to `comfy.model_management.pin_memory()` / `unpin_memory()`.
 - **Result:** Offloaded `lowvram` GGUF layers now pin cleanly (`is_pinned() == True`, ~2.3× faster H2D), obey ComfyUI's `MAX_PINNED_MEMORY` budget, and unpin cleanly on unload.
 
-### 6. Additional Text Encoder Architectures (`loader.py`)
+### 6. Additional Text Encoder Architectures & Vision `mmproj` Support (`loader.py`, `nodes.py`)
 - Added `gemma2` (with `GEMMA3_SD_MAP`, `-1.0` RMSNorm correction, and SentencePiece tokenizer), `qwen2`, `mistral3` (with Tekken tokenizer support for 131072-vocab models), and **`qwen35`** (for **MOSS-Image** / **PAN 2** / Qwen 3.5 0.8B–27B) to `TXT_ARCH_LIST`.
 - For `qwen35`, added `QWEN35_SD_MAP` (using the `model.language_model.` prefix expected by ComfyUI's `detect_te_model()`, mapping hybrid Gated DeltaNet `attn_qkv`/`attn_gate`/`ssm_*` + full-attention `attn_q/k/v/output`) and `qwen35_corrections()` reversing all `llama.cpp` conversions: `+1.0` RMSNorm offset (excluding `linear_attn.norm` which uses `add=False`), `ssm_a = -exp(A_log) -> A_log = log(-ssm_a)`, 2D→3D `conv1d.weight` unsqueeze, and `_unreorder_v_heads` (tiled→grouped inverse of `llama.cpp`'s `_LinearAttentionVReorderBase._reorder_v_heads` across all 8 DeltaNet tensors, done losslessly in-place on quantized blocks when `head_v_dim % block_size == 0`). Also fixed `get_gguf_metadata()` to handle `UINT32` + `.item()` under NumPy 2.x.
+- Added **`qwen3vl` & `qwen35` `mmproj` vision loader** (`QWEN3VL_VISION_SD_MAP`, `_remap_deepstack_keys()`, and `model.visual.` vs `visual.` prefix handling for `detect_te_model()` across 2B/4B/8B/32B MiniMax H3) verified against `llama.cpp/conversion/qwen3vl.py` (`Qwen3VLVisionModel`), using `FastGGUFReader` automatically.
+- Added optional **`mmproj` selector** (`auto` / `none` / explicit `.gguf` list, default `auto`) to `CLIPLoaderGGUF` in `nodes.py`.
+- Added two standalone helper scripts in `tools/` for custom-connector TEs (e.g. Pruna `p-h3-image` Qwen3-VL-4B + `text_connector.*`):
+  - `tools/inject_connector_gguf.py`: Surgically copies an existing quantized `.gguf` verbatim and appends `text_connector.*` tensors from `.safetensors` (no re-quantization, zero ComfyUI dependency).
+  - `tools/convert_ph3_gguf.py`: End-to-end `llama.cpp` `convert_hf_to_gguf.py` + optional `llama-quantize` + automatic `text_connector.*` re-injection (works with stock `llama.cpp`, no patching required).
 
 ### 7. Explicit Guard for `TextGenerate` / `TextGenerateV2` (`nodes.py`)
 - **Cause:** Text generation runs 1 forward pass per token (hundreds of passes, capping pure-PyTorch `dequant.py` at ~2–5 tok/s) and hits two issues on tied-embedding LLMs like Qwen3: (1) `BaseQwen3.logits()` passes `embed_tokens` directly to ComfyUI's `cast_bias_weight`, and (2) `GGMLOps` does not wrap `RMSNorm`, so `GGMLTensor` propagates onto activations where upstream `GGMLTensor.clone()` returns `self`.
@@ -67,6 +72,7 @@ This fork focuses on making **GGUF Text Encoders (TE)** fast, memory-efficient, 
 | Partial `lowvram` load (`Q8_0`, 2.1 GB usable VRAM) | GPU-bounce detach + unpinned H2D | **CPU detach + pinned DMA** (`1949 MB` loaded, `2173 MB` offloaded, `4122 MB` total vs `4864 MB` before) |
 | Row-indexed `Embedding` numerical accuracy | — | **`max_abs_diff = 0.0`** |
 | `Qwen3.5-9B-Q8_0.gguf` (`moss_image` TE, 427/427 LM keys) | Unsupported | **`0.075 s` load**, **`cos = 0.999558`** vs `qwen3.5_9b_int8_convrot.safetensors` |
+| `p-h3-image-Qwen3VL-4B-Q4_K_M.gguf` + `mmproj-Qwen3VL-4B-Instruct-F16.gguf` (`minimax` TE) | Unsupported | **`0.083 s` load**, 0 missing keys (LLM + 315 visual + 6 connector), **`cos = 0.999985`** vs `p-h3-image_text_encoder_int8_convrot.safetensors` |
 
 ---
 

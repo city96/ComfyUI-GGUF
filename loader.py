@@ -331,6 +331,21 @@ CLIP_VISION_SD_MAP = {
     "ln2.": "norm2.",
 }
 
+QWEN3VL_VISION_SD_MAP = {
+    "mm.0.": "visual.merger.linear_fc1.",
+    "mm.2.": "visual.merger.linear_fc2.",
+    "v.post_ln.": "visual.merger.norm.",
+    "v.patch_embd": "visual.patch_embed.proj",
+    "v.position_embd": "visual.pos_embed",
+    "v.blk.": "visual.blocks.",
+    "attn_qkv.": "attn.qkv.",
+    "attn_out.": "attn.proj.",
+    "ffn_up.": "mlp.linear_fc1.",
+    "ffn_down.": "mlp.linear_fc2.",
+    "ln1.": "norm1.",
+    "ln2.": "norm2.",
+}
+
 def sd_map_replace(raw_sd, key_map):
     sd = {}
     for k,v in raw_sd.items():
@@ -478,10 +493,30 @@ def strip_quant_suffix(name):
         name = name[:match.start()]
     return name
 
-def gguf_mmproj_loader(path):
-    # Reverse version of Qwen2VLVisionModel.modify_tensors
-    logging.info("Attenpting to find mmproj file for text encoder...")
+def _remap_deepstack_keys(vsd):
+    """Map v.deepstack.<layer_idx>.{norm,fc1,fc2}.* -> visual.deepstack_merger_list.<pos>.{norm,linear_fc1,linear_fc2}.*"""
+    layer_indices = set()
+    for k in vsd:
+        if k.startswith("v.deepstack."):
+            parts = k.split(".")
+            if len(parts) >= 4 and parts[2].isdigit():
+                layer_indices.add(int(parts[2]))
+    if not layer_indices:
+        return vsd
+    idx_to_pos = {layer_idx: pos for pos, layer_idx in enumerate(sorted(layer_indices))}
+    sub_map = {"norm": "norm", "fc1": "linear_fc1", "fc2": "linear_fc2"}
+    out = {}
+    for k, v in vsd.items():
+        if k.startswith("v.deepstack."):
+            parts = k.split(".", 4)
+            if len(parts) == 5 and parts[2].isdigit() and parts[3] in sub_map:
+                pos = idx_to_pos[int(parts[2])]
+                out[f"visual.deepstack_merger_list.{pos}.{sub_map[parts[3]]}.{parts[4]}"] = v
+                continue
+        out[k] = v
+    return out
 
+def _find_mmproj_path(path, required=True):
     # get name to match w/o quant suffix
     tenc_fname = os.path.basename(path)
     tenc = os.path.splitext(tenc_fname)[0].lower()
@@ -490,7 +525,7 @@ def gguf_mmproj_loader(path):
     # try and find matching mmproj
     target = []
     root = os.path.dirname(path)
-    for fname in os.listdir(root):
+    for fname in sorted(os.listdir(root)):
         name, ext = os.path.splitext(fname)
         if ext.lower() != ".gguf":
             continue
@@ -500,30 +535,50 @@ def gguf_mmproj_loader(path):
             target.append(fname)
 
     if len(target) == 0:
-        logging.error(f"Error: Can't find mmproj file for '{tenc_fname}' (matching:'{tenc}')! Qwen-Image-Edit will be broken!")
-        return {}
+        if required:
+            logging.error(f"Error: Can't find mmproj file for '{tenc_fname}' (matching:'{tenc}')! Qwen-Image-Edit will be broken!")
+        else:
+            logging.info(f"No matching mmproj file found for '{tenc_fname}', loading text encoder only.")
+        return None
     if len(target) > 1:
-        logging.error(f"Ambiguous mmproj for text encoder '{tenc_fname}', will use first match.")
+        logging.warning(f"Ambiguous mmproj for text encoder '{tenc_fname}', using '{target[0]}' (or select one explicitly in CLIPLoaderGGUF).")
+    return os.path.join(root, target[0])
 
-    logging.info(f"Using mmproj '{target[0]}' for text encoder '{tenc_fname}'.")
-    target = os.path.join(root, target[0])
+def gguf_mmproj_loader(path, arch="qwen2vl", mmproj_path=None):
+    # Reverse version of Qwen2VLVisionModel / Qwen3VLVisionModel.modify_tensors
+    if mmproj_path == "none":
+        return {}
+
+    if mmproj_path is None or mmproj_path == "auto":
+        logging.info("Attempting to find mmproj file for text encoder...")
+        target = _find_mmproj_path(path, required=(arch == "qwen2vl"))
+        if target is None:
+            return {}
+    else:
+        target = mmproj_path
+
+    logging.info(f"Using mmproj '{os.path.basename(target)}' for text encoder '{os.path.basename(path)}'.")
     vsd, _ = gguf_sd_loader(target, is_text_model=True)
 
-    # concat 4D to 5D
+    # concat 4D to 5D temporal patch_embed (Conv3D split into 2x Conv2D in llama.cpp)
     if "v.patch_embd.weight.1" in vsd:
         w1 = dequantize_tensor(vsd.pop("v.patch_embd.weight"), dtype=torch.float32)
         w2 = dequantize_tensor(vsd.pop("v.patch_embd.weight.1"), dtype=torch.float32)
         vsd["v.patch_embd.weight"] = torch.stack([w1, w2], dim=2)
 
-    # run main replacement
-    vsd = sd_map_replace(vsd, CLIP_VISION_SD_MAP)
+    if arch in {"qwen3vl", "qwen35"}:
+        vsd = _remap_deepstack_keys(vsd)
+        vsd = sd_map_replace(vsd, QWEN3VL_VISION_SD_MAP)
+    else:
+        vsd = sd_map_replace(vsd, CLIP_VISION_SD_MAP)
 
-    # handle split Q/K/V
+    # handle split Q/K/V (older mmproj files that store Q, K, V separately instead of attn_qkv)
     if "visual.blocks.0.attn_q.weight" in vsd:
         attns = {}
         # filter out attentions + group
-        for k,v in vsd.items():
-            if any(x in k for x in ["attn_q", "attn_k", "attn_v"]):
+        for k in list(vsd.keys()):
+            if any(x in k for x in ["attn_q.", "attn_k.", "attn_v."]):
+                v = vsd.pop(k)
                 k_attn, k_name = k.rsplit(".attn_", 1)
                 k_attn += ".attn.qkv." + k_name.split(".")[-1]
                 if k_attn not in attns:
@@ -533,7 +588,7 @@ def gguf_mmproj_loader(path):
                 )
 
         # recombine
-        for k,v in attns.items():
+        for k, v in attns.items():
             suffix = k.split(".")[-1]
             vsd[k] = torch.cat([
                 v[f"q.{suffix}"],
@@ -677,7 +732,7 @@ def gguf_gemma3_tokenizer_loader(path):
     del reader
     return torch.ByteTensor(list(spm.SerializeToString()))
 
-def gguf_clip_loader(path):
+def gguf_clip_loader(path, mmproj_path=None):
     sd, extra = gguf_sd_loader(path, is_text_model=True)
     arch = extra.get("arch_str", None)
     if arch in {"t5", "t5encoder"}:
@@ -705,8 +760,12 @@ def gguf_clip_loader(path):
             sd = sd_map_replace(sd, LLAMA_SD_MAP)
         if arch == "llama":
             sd = llama_permute(sd, 32, 8) # L3 / Mistral
-        if arch == "qwen2vl":
-            vsd = gguf_mmproj_loader(path)
+        if arch in {"qwen2vl", "qwen3vl", "qwen35"}:
+            vsd = gguf_mmproj_loader(path, arch=arch, mmproj_path=mmproj_path)
+            if arch == "qwen3vl" and vsd and "model.layers.49.self_attn.q_proj.weight" not in sd:
+                # ComfyUI detect_te_model() expects "model.visual." for Qwen3-VL 2B/4B/8B,
+                # while 32B (MiniMax H3, >=50 layers) expects "visual.".
+                vsd = {f"model.{k}" if k.startswith("visual.") else k: v for k, v in vsd.items()}
             sd.update(vsd)
     else:
         pass
