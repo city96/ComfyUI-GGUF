@@ -58,7 +58,16 @@ def dequantize_tensor(tensor, dtype=None, dequant_dtype=None, use_triton=True):
     if qtype in TORCH_COMPATIBLE_QTYPES:
         return tensor.to(dtype)
     elif qtype in dequantize_functions:
-        dequant_dtype = dtype if dequant_dtype == "target" else dequant_dtype
+        if dequant_dtype == "target":
+            dequant_dtype = dtype
+        elif (
+            dequant_dtype is None
+            and use_triton
+            and tensor.is_cuda
+            and qtype in _TRITON_DEQUANT_FUNCTIONS
+            and dtype in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            dequant_dtype = dtype
         out = dequantize(tensor.data, qtype, oshape, dtype=dequant_dtype, use_triton=use_triton)
         return out if (dtype is None or out.dtype == dtype) else out.to(dtype)
     else:

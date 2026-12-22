@@ -7,7 +7,7 @@ import logging
 import comfy.ops
 import comfy.lora
 import comfy.model_management
-from .dequant import dequantize_tensor, dequantize, dequantize_functions, is_quantized, is_torch_compatible, TRITON_AVAILABLE
+from .dequant import dequantize_tensor, dequantize, dequantize_functions, is_quantized, is_torch_compatible, TRITON_AVAILABLE, _TRITON_DEQUANT_FUNCTIONS
 from .triton_dequant import fused_ggml_gemv_triton
 from .cuda_gemv import fused_ggml_gemv_cuda
 
@@ -57,12 +57,23 @@ if _CK_AVAILABLE and QuantizedTensor is not None:
             dtype = params.orig_dtype
             raw_shape = (params.orig_shape[1], params.orig_shape[0]) if params.transposed else params.orig_shape
             if qtype in dequantize_functions:
-                out = dequantize(qdata, qtype, raw_shape, dtype=None, use_triton=params.use_triton)
+                dequant_dtype = (
+                    dtype
+                    if (
+                        params.use_triton
+                        and qdata.is_cuda
+                        and qtype in _TRITON_DEQUANT_FUNCTIONS
+                        and dtype in (torch.float16, torch.bfloat16, torch.float32)
+                    )
+                    else None
+                )
+                out = dequantize(qdata, qtype, raw_shape, dtype=dequant_dtype, use_triton=params.use_triton)
                 out = out if (dtype is None or out.dtype == dtype) else out.to(dtype)
             else:
                 new = gguf.quants.dequantize(qdata.cpu().numpy(), qtype)
                 out = torch.from_numpy(new).to(qdata.device, dtype=dtype)
-            return out.t() if params.transposed else out
+            # QuantizedTensor.dequantize() applies the deferred transpose when params.transposed is True.
+            return out
 
         @classmethod
         def get_plain_tensors(cls, qtensor):

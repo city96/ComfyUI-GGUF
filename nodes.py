@@ -365,6 +365,91 @@ def _enable_llama_cuda_graphs(cond_stage_model):
             m.prefetch_dynamic_vbars = True
 
 
+_TE_COMPUTE_DTYPES = {
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+}
+
+
+def _patch_te_compute_dtype(cond_stage_model, te_dtype):
+    """Optionally run text encoding (LLM + mmproj vision encoder) in bf16/fp16
+    instead of ComfyUI's default fp32. 'default' is a no-op."""
+    target_dtype = _TE_COMPUTE_DTYPES.get(te_dtype)
+    if target_dtype is None:
+        return
+    patched_tr = set()
+    patched_vis = set()
+    for m in cond_stage_model.modules():
+        tr = getattr(m, "transformer", None)
+        if tr is None or id(tr) in patched_tr:
+            continue
+        patched_tr.add(id(tr))
+
+        for vis_attr in ("visual", "vision_model"):
+            vis = getattr(tr, vis_attr, None)
+            if vis is not None and id(vis) not in patched_vis:
+                patched_vis.add(id(vis))
+                orig_vis_fwd = vis.forward
+
+                def _make_vis_fwd(fn, dt):
+                    def _vis_fwd(x, *args, **kwargs):
+                        if isinstance(x, torch.Tensor) and x.is_floating_point():
+                            x = x.to(dt)
+                        return fn(x, *args, **kwargs)
+                    return _vis_fwd
+
+                vis.forward = _make_vis_fwd(orig_vis_fwd, target_dtype)
+
+                # Qwen3/3.5 vision pos_embed is often stored in fp32, which would
+                # promote (bf16 + fp32) back to fp32 before the vision blocks.
+                if hasattr(vis, "fast_pos_embed_interpolate"):
+                    orig_pos_interp = vis.fast_pos_embed_interpolate
+
+                    def _make_pos_interp(fn, dt):
+                        def _pos_interp(*args, **kwargs):
+                            out = fn(*args, **kwargs)
+                            if isinstance(out, torch.Tensor) and out.is_floating_point():
+                                out = out.to(dt)
+                            return out
+                        return _pos_interp
+
+                    vis.fast_pos_embed_interpolate = _make_pos_interp(orig_pos_interp, target_dtype)
+
+        orig_tr_fwd = tr.forward
+
+        def _make_tr_fwd(fn, dt):
+            def _tr_fwd(*args, **kwargs):
+                if "embeds" in kwargs and isinstance(kwargs["embeds"], torch.Tensor):
+                    kwargs["embeds"] = kwargs["embeds"].to(dt)
+                if "dtype" in kwargs:
+                    kwargs["dtype"] = dt
+                embeds_info = kwargs.get("embeds_info")
+                if embeds_info:
+                    new_info = []
+                    changed = False
+                    for item in embeds_info:
+                        if (
+                            isinstance(item, dict)
+                            and isinstance(item.get("extra"), dict)
+                            and "deepstack" in item["extra"]
+                        ):
+                            item = dict(item)
+                            ex = dict(item["extra"])
+                            ex["deepstack"] = [
+                                d.to(dt) if isinstance(d, torch.Tensor) else d
+                                for d in ex["deepstack"]
+                            ]
+                            item["extra"] = ex
+                            changed = True
+                        new_info.append(item)
+                    if changed:
+                        kwargs["embeds_info"] = new_info
+                return fn(*args, **kwargs)
+            return _tr_fwd
+
+        tr.forward = _make_tr_fwd(orig_tr_fwd, target_dtype)
+
+
 class CLIPLoaderGGUF:
     @classmethod
     def INPUT_TYPES(s):
@@ -377,6 +462,7 @@ class CLIPLoaderGGUF:
             "optional": {
                 "mmproj": (s.get_mmproj_filename_list(), {"default": "auto"}),
                 "dequant_backend": (["auto", "triton", "pytorch"], {"default": "auto"}),
+                "te_dtype": (["default", "bfloat16", "float16"], {"default": "default"}),
             },
         }
 
@@ -415,7 +501,7 @@ class CLIPLoaderGGUF:
             clip_data.append(sd)
         return clip_data
 
-    def load_patcher(self, clip_paths, clip_type, clip_data, dequant_backend="auto"):
+    def load_patcher(self, clip_paths, clip_type, clip_data, dequant_backend="auto", te_dtype="default"):
         use_triton = resolve_use_triton(dequant_backend)
         clip = comfy.sd.load_text_encoder_state_dicts(
             clip_type = clip_type,
@@ -433,13 +519,14 @@ class CLIPLoaderGGUF:
             clip.patcher = GGUFModelPatcher.clone(clip.patcher)
             clip.cond_stage_model.generate = _unsupported_gguf_generate
         _patch_missing_mmproj_guard(clip.cond_stage_model, clip_data)
+        _patch_te_compute_dtype(clip.cond_stage_model, te_dtype)
         return clip
 
-    def load_clip(self, clip_name, type="stable_diffusion", mmproj="auto", dequant_backend="auto"):
+    def load_clip(self, clip_name, type="stable_diffusion", mmproj="auto", dequant_backend="auto", te_dtype="default"):
         clip_path = folder_paths.get_full_path("clip", clip_name)
         mmproj_path = mmproj if mmproj in ("auto", "none", None) else folder_paths.get_full_path("clip", mmproj)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
-        return (self.load_patcher([clip_path], clip_type, self.load_data([clip_path], mmproj_path=mmproj_path, dequant_backend=dequant_backend), dequant_backend=dequant_backend),)
+        return (self.load_patcher([clip_path], clip_type, self.load_data([clip_path], mmproj_path=mmproj_path, dequant_backend=dequant_backend), dequant_backend=dequant_backend, te_dtype=te_dtype),)
 
 class DualCLIPLoaderGGUF(CLIPLoaderGGUF):
     @classmethod
